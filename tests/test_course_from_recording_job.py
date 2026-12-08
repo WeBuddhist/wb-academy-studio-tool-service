@@ -2,12 +2,14 @@
 
 import numpy as np
 import pytest
+import requests
 
 from studio_tool_service import audio, config
 from studio_tool_service.course_from_recording import job as job_module
 from studio_tool_service.course_from_recording import clean, suggest, voices
 from studio_tool_service.course_from_recording.monlam import MonlamRefused
-from studio_tool_service.course_from_recording.studio import JobStopped, StudioUnavailable
+from studio_tool_service.course_from_recording.studio import JobStopped, StudioUnavailable, TokenRefused
+from studio_tool_service.errors import TryLater
 from studio_tool_service.llm import LLMError, LLMRefused
 
 FOLDER = "studio-tools/course-from-recording/Sherab-tspc12-2026/2026-11-03_day-1_a101e248"
@@ -30,8 +32,11 @@ class FakeStudio:
         self.stopped = None
         self.stop_when = lambda fields: None
         self.unavailable_when = lambda fields: False
+        self.read_error = None  # raised when the job is read
 
     def job(self, job_id):
+        if self.read_error:
+            raise self.read_error
         return self.data
 
     def report(self, job_id, attempts=None, **fields):
@@ -257,6 +262,62 @@ def test_a_job_that_is_not_queued_is_left_alone(fakes):
     assert studio.reports == []
 
 
+def test_an_unusable_answer_when_reading_the_job_fails_it_instead_of_dropping_it(fakes):
+    studio = FakeStudio(a_job())
+    studio.read_error = requests.HTTPError("400 Client Error")
+
+    fakes(studio.data, studio=studio)
+
+    assert studio.reports == [{"status": "failed", "error": job_module.GENERIC_ERROR}]
+
+
+def test_a_job_read_without_a_status_fails_instead_of_being_dropped(fakes):
+    job = a_job()
+    del job["status"]
+
+    studio, _ = fakes(job)
+
+    assert studio.reports == [{"status": "failed", "error": job_module.GENERIC_ERROR}]
+
+
+def test_a_refused_token_keeps_the_job_on_the_queue(fakes):
+    studio = FakeStudio(a_job())
+    studio.read_error = TokenRefused("HTTP 403")
+
+    with pytest.raises(TryLater):
+        fakes(studio.data, studio=studio)
+
+    assert studio.reports == []  # Studio would refuse a report too
+
+
+def test_giving_up_on_a_job_tells_the_author(monkeypatch):
+    studio = FakeStudio(a_job())
+    monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
+
+    job_module.give_up(studio.data["id"], config.load(ENV), "Studio answered 500")
+
+    assert studio.reports == [{"status": "failed", "error": job_module.GAVE_UP}]
+
+
+def test_giving_up_waits_too_while_studio_cannot_be_told(monkeypatch):
+    studio = FakeStudio(a_job())
+    studio.unavailable_when = lambda fields: True
+    monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
+
+    with pytest.raises(TryLater):
+        job_module.give_up(studio.data["id"], config.load(ENV), "Studio answered 500")
+
+
+def test_a_job_studio_stopped_meanwhile_is_left_as_it_is_when_it_cannot_be_read(fakes):
+    studio = FakeStudio(a_job())
+    studio.read_error = requests.HTTPError("400 Client Error")
+    studio.stopped = "cancelled"
+
+    fakes(studio.data, studio=studio)  # the refused failure report is not raised
+
+    assert studio.reports == []
+
+
 def test_the_step_shows_at_once_and_getting_the_recording_ready_counts_as_its_first_part(fakes, monkeypatch):
     monkeypatch.setattr(voices, "find_voices", lambda *args, **kwargs: TIMELINE)
 
@@ -375,6 +436,37 @@ def test_no_speech_at_all_is_explained(fakes, monkeypatch):
     studio, _ = fakes(a_job())
 
     assert studio.reports[-1]["error"].startswith("No one could be heard speaking")
+
+
+@pytest.mark.parametrize("failure", [voices.NoSpeech("No speech was found."), OSError("disk full")])
+def test_starting_over_while_a_step_fails_still_removes_what_the_run_wrote(fakes, monkeypatch, failure):
+    def failing(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(voices, "find_voices", failing)
+    studio = FakeStudio(a_job())
+    # The author starts over just before the failure is reported: Studio refuses the report.
+    studio.stop_when = lambda fields: fields.get("status") == "failed" and "cancelled"
+    storage = FakeStorage({ORIGINAL: b"audio"})
+
+    fakes(studio.data, storage, studio=studio)  # not raised
+
+    assert "failed" not in studio.statuses()
+    assert list(storage.files) == [ORIGINAL]  # job.json, written before the step, is gone
+
+
+def test_a_failure_report_refused_for_another_reason_stops_without_deleting(fakes, monkeypatch):
+    def failing(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(voices, "find_voices", failing)
+    studio = FakeStudio(a_job())
+    studio.stop_when = lambda fields: fields.get("status") == "failed" and "course_ready"
+    storage = FakeStorage({ORIGINAL: b"audio"})
+
+    fakes(studio.data, storage, studio=studio)
+
+    assert f"{FOLDER}/job.json" in storage.files
 
 
 def test_progress_never_goes_back_when_garbled_pieces_are_sent_again(fakes, monkeypatch):

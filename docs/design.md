@@ -185,6 +185,11 @@ The main loop:
    `<tool>:<job id>`, e.g. `course_from_recording:3f2c…`, so later tools share the same queue. `BLMOVE`
    moves it to `studio_tool_service:jobs:processing`, so a job is never lost if the container restarts.
    On start-up, anything left in `processing` goes back to the front of the queue.
+   A job that has to wait (Studio restarting, or failing on that one job) is set aside in the sorted set
+   `studio_tool_service:jobs:later` until it is due again: 30 s, then 1, 2, 5, 10 and 15 minutes, with the
+   tries counted in the hash `studio_tool_service:jobs:tries`. The other jobs carry on meanwhile. On the
+   8th try (about 48 minutes in) the service gives up and marks the job failed in Studio, so the author
+   gets Retry; while Studio can't be told either, the job keeps coming back every 15 minutes.
 2. Download the recording from S3 into a temporary folder.
 3. Run the steps in order. A step whose output is already in S3 is skipped, so a retried or restarted
    job continues where it stopped.
