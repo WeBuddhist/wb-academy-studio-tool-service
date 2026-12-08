@@ -2,6 +2,10 @@
 
 $details
 
+## The course so far
+
+$course_so_far
+
 ## The task
 
 Below is everything the teacher said, one numbered line per short piece of speech, with the time it starts
@@ -29,7 +33,14 @@ Rules:
 - Opening prayers, greetings or practical announcements can be a short lesson of their own: the course's
   author can switch it off.
 - Titles are in Tibetan, short (a few words), and say what is taught, like the chapter titles of a Dharma
-  book. `course_title` is the whole teaching's title, in Tibetan.
+  book. `course_title` is the title of this recording's whole teaching, in Tibetan.
+- Don't number the titles (no "1.", "༡།" or "first" in front): the sections are numbered when the course is
+  written.
+- When the course already has sections (above), this recording continues it: its sections come after them.
+  Title the sections and lessons for what this recording teaches, in the same style as the course's titles
+  but always in Tibetan, even where the course's titles are in English or another language, and without
+  repeating a title the course already has. If the teacher goes over something taught before, title
+  it as a review or continuation of it.
 
 ## The teacher's words
 

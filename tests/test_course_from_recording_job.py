@@ -505,12 +505,14 @@ TRANSCRIBED = {"transcript": "3-transcript/transcript.txt", "transcript_json": "
 class FakeLLM:
     refuse = None  # an error to raise instead of answering
     calls = 0
+    prompts = []
 
     def __init__(self, api_key, model):
         self.tokens_in = self.tokens_out = 0
 
     def json(self, prompt, schema, system=""):
         FakeLLM.calls += 1
+        FakeLLM.prompts.append(prompt)
         if FakeLLM.refuse:
             raise FakeLLM.refuse
         if schema is suggest.OUTLINE_SCHEMA:
@@ -543,7 +545,7 @@ def transcribed_storage(**files):
 @pytest.fixture
 def course_fakes(fakes, monkeypatch):
     monkeypatch.setattr(job_module, "LLM", FakeLLM)
-    FakeLLM.refuse, FakeLLM.calls = None, 0
+    FakeLLM.refuse, FakeLLM.calls, FakeLLM.prompts = None, 0, []
     cut = []
 
     def mp3(sound, rate, dest):
@@ -572,6 +574,22 @@ def test_once_the_transcript_is_checked_a_course_is_suggested(course_fakes):
     assert draft["sections"][0]["lessons"][1]["reflection"] == ["བསམ།"]
     assert storage.files[f"{FOLDER}/4-course/suggestion.json"] == draft
     assert FakeLLM.calls == 3  # the outline, then each lesson
+
+
+def test_the_suggestion_continues_the_course_studio_sent(course_fakes):
+    context = {"course_name": "སྤྱོད་འཇུག", "sections": [{"title": "༡། སྐྱབས་འགྲོ།", "lessons": [
+        {"title": "སྐྱབས་ཡུལ།", "summary": "བསྡུས་དོན།"}
+    ]}]}
+
+    course_fakes(a_job(results=TRANSCRIBED, course_context=context), transcribed_storage())
+
+    assert len(FakeLLM.prompts) == 3
+    assert all("1. ༡། སྐྱབས་འགྲོ།" in asked and "སྐྱབས་ཡུལ།: བསྡུས་དོན།" in asked for asked in FakeLLM.prompts)
+
+
+def test_a_job_from_before_the_course_context_is_a_new_course(course_fakes):
+    course_fakes(a_job(results=TRANSCRIBED), transcribed_storage())  # no course_context at all
+    assert all("This is a new course" in asked for asked in FakeLLM.prompts)
 
 
 def test_suggesting_needs_an_openrouter_key(course_fakes):

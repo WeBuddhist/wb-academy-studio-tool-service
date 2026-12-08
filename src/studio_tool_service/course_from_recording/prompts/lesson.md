@@ -2,6 +2,10 @@
 
 $details
 
+## The course so far
+
+$course_so_far
+
 ## The lesson
 
 Course: $course_title
@@ -20,6 +24,9 @@ Below is what the teacher says in this lesson. Write, in Tibetan, for a learner 
   says in one sentence why the answer is right, from the teaching. Ask only about what this lesson says.
 - `reflection`: 3 open questions for the learner to reflect on, about how this teaching applies to their own
   mind and life. These have no right answer.
+
+When the course already has lessons (above), the learner has studied them: write as for someone continuing
+the course, and don't explain again what an earlier lesson covered unless this teacher goes over it here.
 
 ## The teacher's words
 

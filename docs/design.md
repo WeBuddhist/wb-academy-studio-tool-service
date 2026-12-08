@@ -94,6 +94,7 @@ One Django model in the plugin app, `RecordingJob`:
 | `original_filename`, `duration_seconds` | `duration_seconds` is filled by the service. |
 | `transcribed_minutes` | Minutes sent for transcription (Monlam or Gemini), for cost tracking. |
 | `results` | JSON: S3 keys of each step's outputs. |
+| `course_context` | JSON, set by Studio when the author asks for a suggestion: what the course already has (`course_name`, `sections` of `{title, lessons: [{title, summary}]}`, summaries cut short). Empty for a new course. |
 | `created`, `modified` | |
 
 Statuses, in order:
@@ -147,7 +148,7 @@ Service endpoints: no user login; every request needs the shared secret in the `
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/course-from-recording/v1/service/jobs/<id>/` | Job details, its S3 folder, the recording's key, the speaker groups and the author's tags. The service reads these instead of trusting anything in the queue entry. |
+| `GET /api/course-from-recording/v1/service/jobs/<id>/` | Job details, its S3 folder, the recording's key, the speaker groups and the author's tags; in phase 2 also the author's transcript corrections, the draft and `course_context`. The service reads these instead of trusting anything in the queue entry. |
 | `PATCH /api/course-from-recording/v1/service/jobs/<id>/` | Progress report: any of `status`, `progress`, `error`, `results` (merged), `duration_seconds`, `transcribed_minutes`, `speaker_groups`, and in phase 2 `course_draft` (with `course_draft_ready`). Only while the job is queued or running. |
 | *phase 2* `POST /api/course-from-recording/v1/service/jobs/<id>/course/` | Only at `writing_course`: the lesson clips the service cut (each lesson needs its `bo` track). Studio copies them to the public bucket and writes the course. Safe to call twice (a written course is returned as it is; one still being written answers `503`). |
 
@@ -345,6 +346,7 @@ Follows the design files' step 6 ("Shape your course") and step 7 ("Draft course
 | Audio | A **Tibetan track** (teacher and chanting) and the **translator's track**, cut at real pauses (as `cut_unit_audio.py` does), MP3 mono 64 kbps, played with `<audio>` from the public assets bucket. |
 | Author's review | The Shape your course screen: rename sections and lessons, switch lessons off, edit summaries, key points and questions. Lesson breaks can't be moved. A required tick: "The teacher or their office has reviewed this outline." |
 | Publishing | The tool **never publishes**. The course is written as an unpublished draft at the end of the course outline; authors keep editing it there, by hand or with the AI course creator's "Edit with SherabAI" section editor, which works on any section. |
+| More recordings | A course can take **one recording after another** (one in progress at a time). Each adds **new sections at the end**; Studio numbers section titles on from the sections already there (`༥། title`), and the model sees what the course already has, to continue it. The author may write a recording as **one section** instead of the suggested ones. |
 | Not now | "Who can receive this teaching", the email when a job finishes, synced transcript, the multilingual block, Open Response. |
 
 ### Who does what
@@ -360,8 +362,8 @@ Follows the design files' step 6 ("Shape your course") and step 7 ("Draft course
 ### Suggesting the course (service, status `suggesting`)
 
 1. Read `3-transcript/transcript.json` and lay the author's corrections (`transcript_edits`) over it.
-2. **Outline:** one call to the model with the recording's details and the teacher's lines, numbered and
-   timed. It returns sections and lessons, each lesson a range of line numbers, with Tibetan titles. The
+2. **Outline:** one call to the model with the recording's details, the course so far and the teacher's
+   lines, numbered and timed. It returns sections and lessons, each lesson a range of line numbers, with Tibetan titles. The
    service checks the ranges (in order, no overlaps, nothing outside the transcript; a small gap joins the
    lesson before it) and Studio's limits (at most 30 sections, 50 lessons in a section), and asks once more
    with the problems if they are wrong.
@@ -370,6 +372,12 @@ Follows the design files' step 6 ("Shape your course") and step 7 ("Draft course
    translator, so no lesson ends with Tibetan that is translated in the next one. The lines the model reads
    are marked "(translator)" where the translator speaks. A break it still puts mid-passage is moved back to
    the passage's start, and a lesson that lies within one passage joins the lesson before it.
+   **The course so far.** When the recording is added to a course that already has sections, Studio's
+   `course_context` goes into both prompts: the sections and lessons already there, with short summaries,
+   so the model continues the course instead of repeating it, and the lessons are written for a learner who
+   has studied those. Titles get no numbers: Studio numbers the sections when it writes them, and a number the
+   model puts in front of a title anyway is taken off. A new course (or a job from before this) is said to be
+   new.
 3. **Lessons:** one call per lesson, three at a time, for its summary, 3–5 key points, 2–3 multiple-choice
    questions (3–4 options, one right answer, a short explanation) and 3 reflection questions. A reply with
    English (Latin-script) words in it is asked for once more. Each reply is saved in `4-course/working/`,
@@ -386,7 +394,7 @@ billing) the first answer.
 Studio keeps the editable copy on the job (`course_draft`); the suggestion in S3 never changes.
 
 ```json
-{"version": 1, "course_title": "…",
+{"version": 1, "course_title": "…", "single_section": false,
  "sections": [{"id": "s1", "title": "…",
    "lessons": [{"id": "s1-l1", "title": "…", "include": true,
      "first_line": 12, "last_line": 48, "start": 123.4, "end": 890.2, "minutes": 12.8,
@@ -399,6 +407,8 @@ Studio keeps the editable copy on the job (`course_draft`); the suggestion in S3
 - `start` is the lesson's first teacher line; `end` is the next lesson's start (or the last speech), so the
   translator's reply to the last line stays in the lesson. The first lesson starts with the first speech of
   the recording, so opening prayers and chanting are in it.
+- `single_section` (the author's choice, default false): write every kept lesson into one section titled
+  `course_title`, instead of the suggested sections. The sections stay in the draft, so it can be undone.
 - The Listen page's text is not in the draft: it is the teacher's own lines in the range, with the
   author's corrections, one paragraph per turn.
 

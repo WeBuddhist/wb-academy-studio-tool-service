@@ -408,7 +408,9 @@ class RecordingJob:
         if lines is None:
             raise StepFailed(MISSING_TRANSCRIPT)
         suggester = Suggester(
-            LLM(self.settings.openrouter_api_key, self.settings.openrouter_model), self.storage, self.key, self.details
+            LLM(self.settings.openrouter_api_key, self.settings.openrouter_model), self.storage, self.key, self.details,
+            # What the course already has, when the recording is added to one (Studio's snapshot).
+            self.job.get("course_context") or {},
         )
         try:
             draft = suggester.run(lines, self.job.get("transcript_edits") or {}, Progress(self.studio, self.id))
