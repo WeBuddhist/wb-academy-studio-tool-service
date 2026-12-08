@@ -28,6 +28,16 @@ class Settings:
         """Jobs being worked on; they go back to the queue if the service stops halfway."""
         return f"{self.queue}:processing"
 
+    @property
+    def later_queue(self) -> str:
+        """Jobs that have to wait, set aside until they are due again (a sorted set: when -> job)."""
+        return f"{self.queue}:later"
+
+    @property
+    def tries_key(self) -> str:
+        """How many times in a row each job has had to wait (a hash: job -> tries)."""
+        return f"{self.queue}:tries"
+
 
 def load(env: Mapping[str, str] = os.environ) -> Settings:
     missing = [name for name in REQUIRED if not env.get(name)]

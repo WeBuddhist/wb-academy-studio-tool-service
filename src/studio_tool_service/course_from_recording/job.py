@@ -23,11 +23,12 @@ import tempfile
 from pathlib import Path
 
 from .. import audio
+from ..errors import TryLater
 from ..llm import LLM, LLMError, LLMRefused
 from ..storage import Storage
 from . import clean, lessons, pieces, transcript, voices
 from .monlam import Monlam, MonlamRefused, Transcriber
-from .studio import JobGone, JobStopped, Progress, Studio, StudioUnavailable
+from .studio import JobGone, JobStopped, Progress, Studio
 from .suggest import SUGGESTION, NoTeacherText, OutlineProblem, Suggester
 
 log = logging.getLogger(__name__)
@@ -61,6 +62,10 @@ RUNNABLE = ("queued", "finding_speakers", "cleaning", "transcribing", "suggestin
 CUT_SHARE = 0.95  # of the cutting step's progress; telling Studio to write the course is the rest
 
 GENERIC_ERROR = "Something went wrong while processing the recording. Try again; if it stops again, ask for help."
+GAVE_UP = (
+    "Studio kept failing while this recording was processed. Try again; the finished steps are kept. "
+    "If it stops again, ask for help."
+)
 MISSING_TRANSCRIPT = "The transcript is missing. Start over to transcribe the recording again."
 
 
@@ -100,23 +105,60 @@ def llm_message(error: LLMError) -> str:
     )
 
 
+def report_failure(studio: Studio, job_id: str, message: str) -> None:
+    """Mark the job failed in Studio, so the author sees why and gets Retry. A job Studio stopped is left as it is."""
+    try:
+        studio.report(job_id, status="failed", error=message)
+    except (JobStopped, JobGone) as stop:
+        log.warning("Job %s: Studio did not take the failure (%s)", job_id, stop)
+
+
+def give_up(job_id: str, settings, reason: str) -> None:
+    """
+    Called by the worker when the job kept having to wait, e.g. Studio answering 500 whenever this one job is
+    read: mark it failed, so the author sees it and can Retry instead of it waiting on the queue for good.
+    Raises TryLater (via the report) when Studio can't be told yet either.
+    """
+    log.warning("Job %s: giving up after waiting too many times (%s)", job_id, reason)
+    report_failure(Studio(settings.cms_url, settings.service_token), job_id, GAVE_UP)
+
+
 def run(job_id: str, settings) -> None:
     """Entry point for the worker: one queue entry "course_from_recording:<job id>"."""
     studio = Studio(settings.cms_url, settings.service_token)
     try:
         job = studio.job(job_id)
+        status = job["status"]
     except JobGone:
         log.warning("Job %s no longer exists in Studio; nothing to do", job_id)
         return
+    except TryLater:
+        raise  # Studio unreachable or refusing the token: the worker keeps the job on the queue
+    except Exception:  # noqa: BLE001 - an answer this run can't use (e.g. a 400, or no status in it)
+        # Without this the job would leave the queue while Studio still shows it queued, with no Retry button.
+        log.exception("Job %s: Studio's answer when the job was read could not be used", job_id)
+        report_failure(studio, job_id, GENERIC_ERROR)
+        return
     # A running status here means the service stopped halfway (e.g. a restart) and put the job back on
     # the queue: carry on with it. Anything else (waiting for the author, done, failed) is left alone.
-    if job["status"] not in RUNNABLE:
-        log.warning("Job %s is %s; nothing to do", job_id, job["status"])
+    if status not in RUNNABLE:
+        log.warning("Job %s is %s; nothing to do", job_id, status)
         return
     storage = Storage(settings.s3_bucket)
     try:
-        with tempfile.TemporaryDirectory(prefix="recording-") as tmp:
-            RecordingJob(job, settings, studio, storage, Path(tmp)).run()
+        try:
+            with tempfile.TemporaryDirectory(prefix="recording-") as tmp:
+                RecordingJob(job, settings, studio, storage, Path(tmp)).run()
+        except (JobStopped, JobGone, TryLater):
+            # TryLater is not the job's fault: the worker sets the job aside, and it continues from its last step.
+            raise
+        except StepFailed as error:
+            log.warning("Job %s failed: %s", job_id, error)
+            studio.report(job_id, status="failed", error=str(error))
+        except Exception:  # noqa: BLE001 - the author sees a plain message; the details are in the log
+            log.exception("Job %s failed", job_id)
+            studio.report(job_id, status="failed", error=GENERIC_ERROR)
+    # Also when Studio refuses the failure report: the author started over while the step was failing.
     except (JobStopped, JobGone) as stop:
         if isinstance(stop, JobStopped) and stop.status != "cancelled":
             log.warning("Job %s stopped: Studio refused its report (%s)", job_id, stop)
@@ -125,14 +167,6 @@ def run(job_id: str, settings) -> None:
         # recording, unless kept), so remove what this run wrote since; the recording is Studio's to handle.
         deleted = storage.delete_folder(job["folder"], keep=ORIGINAL_FOLDER)
         log.info("Job %s: the author started over; stopped and deleted %s files written since", job_id, deleted)
-    except StudioUnavailable:
-        raise  # not the job's fault: the worker puts it back on the queue, and it continues from its last step
-    except StepFailed as error:
-        log.warning("Job %s failed: %s", job_id, error)
-        studio.report(job_id, status="failed", error=str(error))
-    except Exception:  # noqa: BLE001 - the author sees a plain message; the details are in the log
-        log.exception("Job %s failed", job_id)
-        studio.report(job_id, status="failed", error=GENERIC_ERROR)
 
 
 class RecordingJob:
@@ -374,7 +408,9 @@ class RecordingJob:
         if lines is None:
             raise StepFailed(MISSING_TRANSCRIPT)
         suggester = Suggester(
-            LLM(self.settings.openrouter_api_key, self.settings.openrouter_model), self.storage, self.key, self.details
+            LLM(self.settings.openrouter_api_key, self.settings.openrouter_model), self.storage, self.key, self.details,
+            # What the course already has, when the recording is added to one (Studio's snapshot).
+            self.job.get("course_context") or {},
         )
         try:
             draft = suggester.run(lines, self.job.get("transcript_edits") or {}, Progress(self.studio, self.id))

@@ -16,7 +16,7 @@ class FakeRedis:
     """The few list commands the worker uses, on plain Python lists (index 0 = LEFT)."""
 
     def __init__(self):
-        self.lists = {}
+        self.lists, self.sorted_sets, self.hashes = {}, {}, {}
 
     def _pop(self, name, side):
         items = self.lists.get(name, [])
@@ -42,6 +42,24 @@ class FakeRedis:
 
     def lpush(self, name, item):
         self._push(name, "LEFT", item)
+
+    def zadd(self, name, mapping):
+        self.sorted_sets.setdefault(name, {}).update(mapping)
+
+    def zrangebyscore(self, name, low, high):
+        members = self.sorted_sets.get(name, {})
+        return [m for m, score in sorted(members.items(), key=lambda pair: pair[1]) if score <= high]
+
+    def zrem(self, name, item):
+        return int(self.sorted_sets.get(name, {}).pop(item, None) is not None)
+
+    def hincrby(self, name, key, amount):
+        values = self.hashes.setdefault(name, {})
+        values[key] = values.get(key, 0) + amount
+        return values[key]
+
+    def hdel(self, name, key):
+        return int(self.hashes.get(name, {}).pop(key, None) is not None)
 
 
 @pytest.fixture
@@ -113,17 +131,104 @@ def test_unknown_tools_are_skipped(settings, tools):
     assert tools == []
 
 
-def test_a_job_that_has_to_wait_goes_back_to_the_end_of_the_queue(settings, monkeypatch):
+@pytest.fixture
+def clock(monkeypatch):
+    """worker.time.time, moved on by hand."""
+    now = {"t": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: now["t"])
+    return now
+
+
+@pytest.fixture
+def waiting(monkeypatch):
+    """Every job has to wait, and the tool's give-up calls are recorded."""
+    ran, gave_up = [], []
+
     def studio_down(job_id, _):
-        raise TryLater("Studio is restarting")
+        ran.append(job_id)
+        raise TryLater("Studio answered 500")
 
     monkeypatch.setattr(worker, "TOOLS", {"course_from_recording": studio_down})
-    monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
-    client = FakeRedis()
-    client.lists[settings.queue] = ["course_from_recording:newer", "course_from_recording:waiting"]
+    monkeypatch.setattr(worker, "GIVE_UP", {"course_from_recording": lambda job_id, _, reason: gave_up.append(job_id)})
+    return ran, gave_up
 
+
+def test_a_job_that_has_to_wait_is_set_aside_and_the_next_job_runs_at_once(settings, clock, monkeypatch):
+    ran = []
+
+    def tool(job_id, _):
+        ran.append(job_id)
+        if job_id == "stuck":
+            raise TryLater("Studio answered 500")
+
+    monkeypatch.setattr(worker, "TOOLS", {"course_from_recording": tool})
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: pytest.fail("the worker must not sleep"))
+    client = FakeRedis()
+    client.lists[settings.queue] = ["course_from_recording:next", "course_from_recording:stuck"]
+
+    worker.process_next(client, settings)
+    worker.process_next(client, settings)
+
+    assert ran == ["stuck", "next"]
+    # Not lost: set aside until it is due, and off the processing list.
+    assert client.sorted_sets[settings.later_queue] == {"course_from_recording:stuck": 1030.0}
+    assert client.lists[settings.processing_queue] == []
+
+
+def test_a_job_set_aside_comes_back_once_it_is_due(settings, clock, tools):
+    client = FakeRedis()
+    client.sorted_sets[settings.later_queue] = {"course_from_recording:later": 1030.0}
+
+    assert not worker.process_next(client, settings)  # not due yet
+    clock["t"] = 1030.0
     assert worker.process_next(client, settings)
 
-    # Not lost: back in the queue, behind the job that was already waiting.
-    assert client.lists[settings.queue] == ["course_from_recording:waiting", "course_from_recording:newer"]
-    assert client.lists[settings.processing_queue] == []
+    assert tools == ["later"]
+    assert client.sorted_sets[settings.later_queue] == {}
+
+
+def test_each_wait_is_longer_and_the_tool_gives_up_after_too_many(settings, clock, waiting):
+    ran, gave_up = waiting
+    client = FakeRedis()
+    item = "course_from_recording:stuck"
+    delays = []
+    for _ in range(worker.GIVE_UP_AFTER - 1):
+        client.lists[settings.queue] = [item]
+        worker.process_next(client, settings)
+        delays.append(client.sorted_sets[settings.later_queue].pop(item) - clock["t"])
+
+    assert delays == [30, 60, 120, 300, 600, 900, 900]
+    assert gave_up == []
+
+    client.lists[settings.queue] = [item]
+    worker.process_next(client, settings)
+
+    assert gave_up == ["stuck"]
+    assert item not in client.sorted_sets[settings.later_queue]  # not tried again
+    assert item not in client.hashes[settings.tries_key]  # a later Retry starts counting afresh
+
+
+def test_a_job_that_cannot_be_given_up_on_yet_keeps_coming_back(settings, clock, waiting, monkeypatch):
+    def studio_still_down(job_id, _, reason):
+        raise TryLater("Studio is still down")
+
+    monkeypatch.setattr(worker, "GIVE_UP", {"course_from_recording": studio_still_down})
+    client = FakeRedis()
+    item = "course_from_recording:stuck"
+    client.hashes[settings.tries_key] = {item: worker.GIVE_UP_AFTER - 1}
+    client.lists[settings.queue] = [item]
+
+    worker.process_next(client, settings)
+
+    assert client.sorted_sets[settings.later_queue] == {item: clock["t"] + worker.RETRY_DELAYS[-1]}
+
+
+def test_a_job_that_runs_to_the_end_forgets_its_earlier_waits(settings, tools):
+    client = FakeRedis()
+    item = "course_from_recording:recovered"
+    client.hashes[settings.tries_key] = {item: 3}
+    client.lists[settings.queue] = [item]
+
+    worker.process_next(client, settings)
+
+    assert client.hashes[settings.tries_key] == {}

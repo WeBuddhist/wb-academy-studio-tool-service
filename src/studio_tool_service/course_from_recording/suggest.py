@@ -10,6 +10,11 @@ default Google's Gemini: studio_tool_service/llm.py).
        questions. A reply with English (Latin-script) words in it is asked for once more.
     3. The draft, in the shape Studio keeps (sherab-custom-plugin course_from_recording CourseDraftSerializer).
 
+When the recording is added to a course that already has sections, Studio sends what the course has
+(course_context: section and lesson titles, short summaries). Both prompts get it as "The course so far", so
+the model continues the course instead of repeating it. Studio numbers the sections itself ("༥། ..."), so
+numbers the model puts at the start of a title are taken off.
+
 The author's corrections (transcript_edits) are laid over the transcript first. Every reply is saved in
 4-course/working/ as it arrives, so a retried job only asks for what is still missing.
 """
@@ -127,6 +132,33 @@ def recording_details(details: dict, lines: List[dict]) -> str:
     return "\n".join(rows)
 
 
+def course_so_far(context: dict) -> str:
+    """What the course already has, from Studio's course_context, for both prompts."""
+    sections = (context or {}).get("sections") or []
+    if not sections:
+        return "This is a new course: nothing has been written yet."
+    rows = [f"Course: {context.get('course_name') or '-'}",
+            "It already has these sections and lessons, in order; this recording continues it:"]
+    for number, section in enumerate(sections, start=1):
+        rows.append(f"{number}. {section.get('title') or '-'}")
+        for lesson in section.get("lessons") or []:
+            summary = (lesson.get("summary") or "").strip()
+            rows.append(f"   - {lesson.get('title') or '-'}" + (f": {summary}" if summary else ""))
+    return "\n".join(rows)
+
+
+# A number the model put at the start of a title ("༥། ", "3. ", "2) "): Studio numbers the sections itself.
+# Only a short number with a mark after it, so a title that starts with a real number keeps it ("༢༠༢༤ ལོའི་...",
+# a year; "༣ དཀོན་མཆོག་...").
+LEADING_NUMBER = re.compile(r"^\s*[0-9༠-༩]{1,3}\s*[།.)\-:]+\s*")
+
+
+def _title(text) -> str:
+    text = text or ""
+    # A title that is only a number keeps it: better than no title.
+    return _cut(LEADING_NUMBER.sub("", text).strip() or text, TITLE_CHARS)
+
+
 def passage_starts(lines: List[dict], said: List[dict]) -> List[int]:
     """
     The lines a lesson may start on: the first line of each passage of the teacher's. With a translator, the
@@ -219,10 +251,10 @@ def check_outline(outline: dict, said: List[dict], starts: Optional[List[int]] =
                 problems.append(f"{name} ({first}-{last}) overlaps the lesson before it or goes back")
                 continue
             previous_last = last
-            lessons.append({"title": _cut(lesson.get("title"), TITLE_CHARS) or f"{l_number}", "first_line": first,
+            lessons.append({"title": _title(lesson.get("title")) or f"{l_number}", "first_line": first,
                             "last_line": last})
         if lessons:
-            sections.append({"title": _cut(section.get("title"), TITLE_CHARS) or f"{s_number}", "lessons": lessons})
+            sections.append({"title": _title(section.get("title")) or f"{s_number}", "lessons": lessons})
     if not sections and not problems:
         problems.append("there are no lessons")
     if problems:
@@ -346,8 +378,10 @@ def build_draft(outline: dict, contents: Dict[str, dict]) -> dict:
 class Suggester:
     """Runs the step for one job. ``key(path)`` gives a path's S3 key in the job's folder."""
 
-    def __init__(self, llm, storage, key: Callable[[str], str], details: dict):
+    def __init__(self, llm, storage, key: Callable[[str], str], details: dict, context: Optional[dict] = None):
         self.llm, self.storage, self.key, self.details = llm, storage, key, details
+        # Studio's course_context: what the course already has (empty for a new course).
+        self.context = context or {}
         self.system = (PROMPTS / "system.md").read_text(encoding="utf-8")
 
     def run(self, lines: List[dict], edits: Dict[str, str], progress: Callable[[float], None]) -> dict:
@@ -355,18 +389,21 @@ class Suggester:
         if not said:
             raise NoTeacherText()
         details = recording_details(self.details, lines)
+        so_far = course_so_far(self.context)
 
-        outline = self.outline(lines, said, details)
+        outline = self.outline(lines, said, details, so_far)
         lesson_times(outline, lines)
         progress(OUTLINE_SHARE)
 
         lessons = [(section, lesson) for section in outline["sections"] for lesson in section["lessons"]]
+        # A course that already exists keeps its name; a new one is called what the model suggested.
+        course_title = self.context.get("course_name") or outline["course_title"]
         contents = {}
         # A few lessons at a time; each reply is saved as it arrives (see lesson()), so a retry after a failure
         # only asks for the rest.
         with ThreadPoolExecutor(max_workers=LESSON_CALLS) as pool:
             asked = {
-                pool.submit(self.lesson, outline["course_title"], section, lesson, said, details): lesson
+                pool.submit(self.lesson, course_title, section, lesson, said, details, so_far): lesson
                 for section, lesson in lessons
             }
             try:
@@ -386,7 +423,7 @@ class Suggester:
                  len(lessons), self.llm.tokens_in, self.llm.tokens_out)
         return draft
 
-    def outline(self, lines: List[dict], said: List[dict], details: str) -> dict:
+    def outline(self, lines: List[dict], said: List[dict], details: str, so_far: str) -> dict:
         starts = passage_starts(lines, said)
         saved_key = self.key(f"{WORKING}/outline.json")
         saved = self.storage.read_json(saved_key)
@@ -396,7 +433,7 @@ class Suggester:
             except OutlineProblem:
                 log.warning("The saved outline no longer fits the transcript; asking the model again")
 
-        request = prompt("outline", details=details, lines=listing(lines, said))
+        request = prompt("outline", details=details, course_so_far=so_far, lines=listing(lines, said))
         reply = self.llm.json(request, OUTLINE_SCHEMA, self.system)
         try:
             outline = check_outline(reply, said, starts)
@@ -409,14 +446,15 @@ class Suggester:
         self.storage.write_json(saved_key, outline)
         return outline
 
-    def lesson(self, course_title: str, section: dict, lesson: dict, said: List[dict], details: str) -> dict:
+    def lesson(self, course_title: str, section: dict, lesson: dict, said: List[dict], details: str,
+               so_far: str) -> dict:
         saved_key = self.key(f"{WORKING}/lesson-{lesson['first_line']}-{lesson['last_line']}.json")
         saved = self.storage.read_json(saved_key)
         if saved:
             return clean_lesson(saved)
         text = "\n".join(line["text"] for line in said if lesson["first_line"] <= line["index"] <= lesson["last_line"])
-        request = prompt("lesson", details=details, course_title=course_title or "-", section_title=section["title"],
-                         lesson_title=lesson["title"], text=text)
+        request = prompt("lesson", details=details, course_so_far=so_far, course_title=course_title or "-",
+                         section_title=section["title"], lesson_title=lesson["title"], text=text)
         content = clean_lesson(self.llm.json(request, LESSON_SCHEMA, self.system))
         english = latin_words(content)
         if english:
