@@ -30,7 +30,9 @@ MAX_VOICES = 6
 MIN_VOICE_MINUTES = 1.0
 MIN_VOICE_SHARE = 0.1  # ... or this share of all speech, if smaller: in a short recording every voice is brief
 SILHOUETTE_SAMPLE = 3000
-BATCH = 64
+# Windows fingerprinted at a time. Kept small: with 64, the model's memory for one batch sometimes went past 8 GB
+# (the worker has 4 GB, and was stopped), even for a 1-minute recording; with 16 it stays under 1 GB, as fast.
+BATCH = 16
 MODEL_SOURCE = "speechbrain/spkrec-ecapa-voxceleb"
 WAVE_LEVELS = 1000  # loudness values saved for the waveform on the tag voices screen
 

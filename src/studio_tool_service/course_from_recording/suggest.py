@@ -93,6 +93,9 @@ LESSON_SCHEMA = _object("lesson_content", {
     "reflection": _list(TEXT),
 })
 
+# A lesson the author combined or split, written again: the lesson's content, and a title for it.
+REWRITE_SCHEMA = _object("rewritten_lesson", {"title": TEXT, **LESSON_SCHEMA["properties"]})
+
 
 def prompt(name: str, **values) -> str:
     return Template((PROMPTS / f"{name}.md").read_text(encoding="utf-8")).substitute(**values)
@@ -464,3 +467,48 @@ class Suggester:
             content = clean_lesson(self.llm.json(again, LESSON_SCHEMA, self.system))
         self.storage.write_json(saved_key, content)
         return content
+
+
+def combined_situation(first: dict, second: dict) -> str:
+    """For the prompt: the author joined these two lessons into one."""
+    return (f'The course\'s author has joined two lessons that follow each other into one, "{first["title"]}" and then '
+            f'"{second["title"]}", because they belong together. Write that one lesson again, for all of the '
+            "teacher's words below, as one lesson, not as two lessons put side by side.")
+
+
+def split_situation(lesson: dict, number: int) -> str:
+    """For the prompt: the author split this lesson in two, and this is part ``number`` (1 or 2)."""
+    which = "first" if number == 1 else "second"
+    return (f'The course\'s author has split the lesson "{lesson["title"]}" in two, because it covers more than one '
+            f"thing. This is the {which} part. Write it as a lesson of its own, for only the teacher's words below.")
+
+
+def rewritten_lesson(llm, details: dict, context: dict, course_title: str, section_title: str, place: dict,
+                     situation: str, lines: List[dict], edits: Dict[str, str], fallback_title: str) -> dict:
+    """
+    A lesson the author combined or split, written again from the teacher's words in its lines (``place``:
+    first_line, last_line). ``situation`` tells the model what the author did. Returns {title, summary, key_points,
+    mcq, reflection}; the title is ``fallback_title`` when the model gives none. Raises NoTeacherText if the
+    teacher says nothing in it.
+    """
+    said = teacher_lines(lines, edits)
+    text = "\n".join(line["text"] for line in said if place["first_line"] <= line["index"] <= place["last_line"])
+    if not text:
+        raise NoTeacherText()
+    system = (PROMPTS / "system.md").read_text(encoding="utf-8")
+    request = prompt("rewrite", details=recording_details(details, lines), course_so_far=course_so_far(context),
+                     course_title=course_title or "-", section_title=section_title or "-", situation=situation,
+                     text=text)
+
+    def ask(words: str) -> dict:
+        reply = llm.json(words, REWRITE_SCHEMA, system)
+        return {"title": _title(reply.get("title")) or _cut(fallback_title, TITLE_CHARS), **clean_lesson(reply)}
+
+    content = ask(request)
+    english = latin_words(content) + LATIN_WORD.findall(content["title"])
+    if english:
+        log.warning("The rewritten lesson had English words (%s); asking once more", ", ".join(english))
+        content = ask(f"{request}\n\n## Your previous answer had English words\n\n{', '.join(english)}\n\n"
+                      "Write it again with everything in Tibetan: no English or other words in Latin letters.")
+    log.info("Lesson written again; model tokens in %s, out %s", llm.tokens_in, llm.tokens_out)
+    return content

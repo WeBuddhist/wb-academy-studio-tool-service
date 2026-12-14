@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 
 from studio_tool_service import config, worker
@@ -89,6 +91,21 @@ def test_transcription_keys_are_optional():
 def test_missing_settings_stop_the_service():
     with pytest.raises(SystemExit, match="S3_BUCKET"):
         config.load({**ENV, "S3_BUCKET": ""})
+
+
+def test_the_quick_queue_has_its_own_lists_and_tools(settings, tools):
+    quick = dataclasses.replace(settings, queue=settings.quick_queue)
+    assert (quick.queue, quick.processing_queue) == ("studio_tool_service:jobs:quick",
+                                                     "studio_tool_service:jobs:quick:processing")
+    client = FakeRedis()
+    client.lists[quick.queue] = ["course_from_recording:asked"]
+    client.lists[settings.queue] = ["course_from_recording:long"]
+    written = []
+
+    assert worker.process_next(client, quick, {"course_from_recording": lambda job_id, _: written.append(job_id)})
+
+    assert (written, tools) == (["asked"], [])  # the main queue's job is left for the main loop
+    assert client.lists[settings.queue] == ["course_from_recording:long"]
 
 
 def test_runs_the_oldest_job_first(settings, tools):
