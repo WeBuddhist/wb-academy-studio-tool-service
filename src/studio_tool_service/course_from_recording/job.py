@@ -32,7 +32,8 @@ from . import clean, lessons, pieces, transcript, voices
 from .monlam import Monlam, MonlamRefused, Transcriber
 from .studio import JobGone, JobStopped, Progress, Studio
 from .suggest import (
-    SUGGESTION, NoTeacherText, OutlineProblem, Suggester, combined_situation, rewritten_lesson, split_situation,
+    SUGGESTION, NoTeacherText, OutlineProblem, Suggester, combined_situation, moved_situation, rewritten_lesson,
+    split_situation,
 )
 
 log = logging.getLogger(__name__)
@@ -203,7 +204,8 @@ def rewrite(job_id: str, settings) -> None:
 
 def rewrite_lessons(job: dict, settings, studio: Studio, storage: Storage = None) -> None:
     """
-    Write the lessons the author asked to combine (two into one) or split (one into two) again, one per part, and
+    Write the lessons the author asked to combine (two into one), split (one into two) or move the line between (two
+    into two) again, one per part, and
     send them to Studio (or why they couldn't be). A failure here is only this request's: the job itself goes on
     waiting for the author, who can ask again.
     """
@@ -232,6 +234,9 @@ def rewrite_lessons(job: dict, settings, studio: Studio, storage: Storage = None
     if request["kind"] == "combine":
         situations = [combined_situation(*originals)]
         fallbacks = [f"{originals[0]['title']} {originals[1]['title']}"]
+    elif request["kind"] == "move":
+        situations = [moved_situation(*originals, number) for number in (1, 2)]
+        fallbacks = [originals[0]["title"], originals[1]["title"]]
     else:
         situations = [split_situation(originals[0], number) for number in (1, 2)]
         fallbacks = [originals[0]["title"]] * 2

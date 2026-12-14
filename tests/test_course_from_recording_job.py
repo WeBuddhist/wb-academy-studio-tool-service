@@ -767,6 +767,24 @@ def test_a_split_lesson_is_written_as_two(course_fakes):
     assert "This is the first part" in first and "This is the second part" in second
 
 
+def test_two_lessons_with_the_line_between_them_moved_are_written_again(course_fakes):
+    job = combining()
+    first, second = job["lesson_rewrite"]["originals"]
+    job["lesson_rewrite"] = {
+        "id": "request-3", "kind": "move", "originals": [first, second],
+        "parts": [{"id": "p0-0", "first_line": 0, "last_line": 0, "start": 0.0, "end": 15.0, "minutes": 0.2},
+                  {"id": "p1-3", "first_line": 1, "last_line": 3, "start": 15.0, "end": 70.0, "minutes": 0.9}],
+    }
+    studio, _ = course_fakes(job, transcribed_storage())
+
+    assert studio.answers == [{"id": "request-3", "lessons": [WRITTEN, WRITTEN]}]
+    first_prompt, second_prompt = FakeLLM.prompts
+    assert "moved the line between two lessons" in first_prompt and "This is the first of the two" in first_prompt
+    assert "This is the second of the two" in second_prompt
+    # Each from its own lines: the teacher's line 0 in the first, line 1 in the second.
+    assert first_prompt.rstrip().endswith("ཀ།") and second_prompt.rstrip().endswith("ཁ།")
+
+
 def test_a_rewritten_lesson_with_english_is_asked_for_again(course_fakes):
     FakeLLM.combined = {"title": "Refuge ཀ་ཁ།"}
     studio, _ = course_fakes(combining(), transcribed_storage())

@@ -483,6 +483,14 @@ def split_situation(lesson: dict, number: int) -> str:
             f"thing. This is the {which} part. Write it as a lesson of its own, for only the teacher's words below.")
 
 
+def moved_situation(first: dict, second: dict, number: int) -> str:
+    """For the prompt: the author moved the line between these two lessons, and this is the first or second now."""
+    which = "first" if number == 1 else "second"
+    return (f'The course\'s author has moved the line between two lessons that follow each other, "{first["title"]}" '
+            f'and then "{second["title"]}", because it was in the wrong place. This is the {which} of the two now. '
+            "Write it as a lesson of its own, for only the teacher's words below.")
+
+
 def rewritten_lesson(llm, details: dict, context: dict, course_title: str, section_title: str, place: dict,
                      situation: str, lines: List[dict], edits: Dict[str, str], fallback_title: str) -> dict:
     """
