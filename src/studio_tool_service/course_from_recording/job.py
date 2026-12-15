@@ -7,6 +7,8 @@ Runs one recording through the "course from a recording" steps.
     Phase 2, the course (each run starts from the author's click in Studio):
         suggest a course (the AI model, through OpenRouter) -> pause while the author shapes it
         cut the lesson audio -> Studio writes the course
+    While the author shapes it, they may ask for two lessons to be combined, or one to be split: the AI writes them
+    again (rewrite, from the worker's quick queue), and the job goes on waiting for the author.
 
 What a run does follows from what is already done: an approved draft -> cut the audio and write the course;
 a transcript -> suggest the course; otherwise phase 1. Every step's result goes to S3 under the job's folder
@@ -21,6 +23,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
+from typing import List, Optional
 
 from .. import audio
 from ..errors import TryLater
@@ -29,7 +32,10 @@ from ..storage import Storage
 from . import clean, lessons, pieces, transcript, voices
 from .monlam import Monlam, MonlamRefused, Transcriber
 from .studio import JobGone, JobStopped, Progress, Studio
-from .suggest import SUGGESTION, NoTeacherText, OutlineProblem, Suggester
+from .suggest import (
+    SUGGESTION, NoTeacherText, OutlineProblem, Suggester, combined_situation, moved_situation, rewritten_lesson,
+    split_situation,
+)
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +173,105 @@ def run(job_id: str, settings) -> None:
         # recording, unless kept), so remove what this run wrote since; the recording is Studio's to handle.
         deleted = storage.delete_folder(job["folder"], keep=ORIGINAL_FOLDER)
         log.info("Job %s: the author started over; stopped and deleted %s files written since", job_id, deleted)
+
+
+REWRITE_ERROR = "Something went wrong while SherabAI wrote these subsections. Try again."
+
+
+def rewrite_message(error: LLMError) -> str:
+    """Why the AI model couldn't write the lessons again, in words for the author."""
+    if isinstance(error, LLMRefused) and error.status in (401, 402, 403):
+        return llm_message(error)
+    return "SherabAI couldn't write these subsections just now. Try again in a few minutes."
+
+
+def rewrite(job_id: str, settings) -> None:
+    """
+    Entry point for the worker's quick queue: the author, shaping the course, asked for lessons to be combined or
+    split. Only that is done here, and the job stays waiting for the author; the long steps are run() on the main
+    queue, so this never waits behind them.
+    """
+    studio = Studio(settings.cms_url, settings.service_token)
+    try:
+        job = studio.job(job_id)
+    except JobGone:
+        log.warning("Job %s no longer exists in Studio; nothing to do", job_id)
+        return
+    if job.get("status") != "course_draft_ready" or not job.get("lesson_rewrite"):
+        log.warning("Job %s has no lessons waiting to be written again; nothing to do", job_id)
+        return
+    rewrite_lessons(job, settings, studio)
+
+
+def rewrite_lessons(job: dict, settings, studio: Studio, storage: Storage = None) -> None:
+    """
+    Write the lessons the author asked to combine (two into one), split (one into two) or move the line between (two
+    into two) again, one per part, and
+    send them to Studio (or why they couldn't be). A failure here is only this request's: the job itself goes on
+    waiting for the author, who can ask again.
+    """
+    request = job["lesson_rewrite"]
+    originals, parts = request["originals"], request["parts"]
+
+    def answer(**fields) -> None:
+        try:
+            studio.rewritten(job["id"], request["id"], **fields)
+        except (JobStopped, JobGone) as stop:
+            # The author started over, or Studio stopped waiting for it (it took too long).
+            log.warning("Job %s: Studio did not take the lessons written again (%s)", job["id"], stop)
+
+    if not settings.openrouter_api_key:
+        answer(error="Writing the course isn't set up on this server yet (no OpenRouter key).")
+        return
+    def write() -> Optional[List[dict]]:
+        """The lessons written, one per part; None if the transcript is missing."""
+        lines = (storage or Storage(settings.s3_bucket)).read_json(f"{job['folder']}/{TRANSCRIPT_JSON}")
+        if lines is None:
+            return None
+        draft = job.get("course_draft") or {}
+        context = job.get("course_context") or {}
+        section = next((item for item in draft.get("sections", [])
+                        if originals[0]["id"] in {lesson["id"] for lesson in item["lessons"]}), {})
+        if request["kind"] == "combine":
+            situations = [combined_situation(*originals)]
+            fallbacks = [f"{originals[0]['title']} {originals[1]['title']}"]
+        elif request["kind"] == "move":
+            situations = [moved_situation(*originals, number) for number in (1, 2)]
+            fallbacks = [originals[0]["title"], originals[1]["title"]]
+        else:
+            situations = [split_situation(originals[0], number) for number in (1, 2)]
+            fallbacks = [originals[0]["title"]] * 2
+        llm = LLM(settings.openrouter_api_key, settings.openrouter_model)
+        return [
+            rewritten_lesson(
+                # A course that already exists keeps its name.
+                llm, job["details"], context, context.get("course_name") or draft.get("course_title"),
+                section.get("title"), place, situation, lines, job.get("transcript_edits") or {}, fallback,
+            )
+            for place, situation, fallback in zip(parts, situations, fallbacks)
+        ]
+
+    # Everything that can fail is in here, reading the transcript too (e.g. S3 briefly failing), so Studio always
+    # hears back and the author isn't left waiting until it gives up on the request.
+    try:
+        written = write()
+    except NoTeacherText:
+        answer(error="The teacher says nothing in part of these subsections for SherabAI to write from.")
+    except LLMError as error:
+        log.warning("Job %s: %s", job["id"], error)
+        answer(error=rewrite_message(error))
+    except TryLater:
+        raise
+    except Exception:  # noqa: BLE001 - the author sees a plain message; the details are in the log
+        log.exception("Job %s: writing lessons again failed", job["id"])
+        answer(error=REWRITE_ERROR)
+    else:
+        if written is None:
+            answer(error=MISSING_TRANSCRIPT)
+            return
+        answer(lessons=written)
+        log.info("Job %s: %s %s written again as %s", job["id"], request["kind"],
+                 [lesson["id"] for lesson in originals], [place["id"] for place in parts])
 
 
 class RecordingJob:

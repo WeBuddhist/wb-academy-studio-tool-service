@@ -1,6 +1,10 @@
 """
 The main loop: take the next job from Redis, run it, repeat. One job at a time.
 
+Beside it, a second loop takes short requests from their own queue (QUICK_TOOLS, e.g. lessons the author asked
+to have written again), so they never wait behind a long job such as a recording being transcribed. It works the
+same way, with its own lists.
+
 The sherab plugin adds jobs to the queue as "<tool>:<job id>", e.g. "course_from_recording:3f2c...".
 A job being worked on sits in a second list, so if the service stops halfway it is put back in the
 queue on the next start, and the tool continues from the last finished step.
@@ -10,8 +14,10 @@ it is due again, longer each time, so the other jobs carry on meanwhile. After a
 gives up on it and tells the author; while even that has to wait, the job keeps coming back.
 """
 
+import dataclasses
 import logging
 import signal
+import threading
 import time
 from typing import Callable, Dict
 
@@ -25,6 +31,10 @@ log = logging.getLogger("studio_tool_service")
 # Tool name -> function that runs one job of that tool.
 TOOLS: Dict[str, Callable[[str, config.Settings], None]] = {
     "course_from_recording": course_from_recording.run,
+}
+# Tool name -> function that runs one short request of that tool, from the quick queue.
+QUICK_TOOLS: Dict[str, Callable[[str, config.Settings], None]] = {
+    "course_from_recording": course_from_recording.rewrite,
 }
 # Tool name -> function that gives up on a job that kept having to wait: (job id, settings, reason). It raises
 # TryLater if it can't tell the author yet either.
@@ -48,13 +58,14 @@ def recover_unfinished(client, settings: config.Settings) -> None:
         log.warning("Re-queued unfinished job %s", item)
 
 
-def run(item: str, settings: config.Settings) -> None:
+def run(item: str, settings: config.Settings, tools: Dict[str, Callable] = None) -> None:
+    tools = TOOLS if tools is None else tools
     tool, _, job_id = item.partition(":")
-    if tool not in TOOLS or not job_id:
+    if tool not in tools or not job_id:
         log.error("Skipping %r: unknown tool or no job id", item)
         return
     log.info("Starting %s job %s", tool, job_id)
-    TOOLS[tool](job_id, settings)
+    tools[tool](job_id, settings)
     log.info("Finished %s job %s", tool, job_id)
 
 
@@ -94,14 +105,14 @@ def set_aside(client, settings: config.Settings, item: str, reason: TryLater) ->
     client.zadd(settings.later_queue, {item: time.time() + delay})
 
 
-def process_next(client, settings: config.Settings) -> bool:
-    """Wait a few seconds for a job and run it. Return False if none came."""
+def process_next(client, settings: config.Settings, tools: Dict[str, Callable] = None) -> bool:
+    """Wait a few seconds for a job and run it (with ``tools``, the main queue's by default). False if none came."""
     requeue_due(client, settings)
     item = client.blmove(settings.queue, settings.processing_queue, WAIT_SECONDS, "RIGHT", "LEFT")
     if item is None:
         return False
     try:
-        run(item, settings)
+        run(item, settings, tools)
     except TryLater as reason:
         # Set aside before it leaves the processing list, so it is never lost; the job continues from its last
         # finished step when it comes back. Meanwhile the next job runs.
@@ -130,10 +141,28 @@ def main() -> None:
     # `docker stop` sends SIGTERM: stop between jobs. A job cut off halfway is re-queued on restart.
     signal.signal(signal.SIGTERM, stop)
 
+    def serve(lane: config.Settings, tools: Dict[str, Callable]) -> None:
+        lane_client = redis.Redis.from_url(lane.redis_url, decode_responses=True, socket_timeout=WAIT_SECONDS + 10)
+        recover_unfinished(lane_client, lane)
+        log.info("Waiting for jobs on %s", lane.queue)
+        while not stopping:
+            try:
+                process_next(lane_client, lane, tools)
+            except redis.RedisError:
+                log.exception("Redis failed on %s; trying again shortly", lane.queue)
+                time.sleep(WAIT_SECONDS)
+
+    # The quick queue in a thread of its own: its requests are calls to the AI model and Studio, light enough to
+    # run beside a long job.
+    quick = threading.Thread(
+        target=serve, args=(dataclasses.replace(settings, queue=settings.quick_queue), QUICK_TOOLS), daemon=True
+    )
+    quick.start()
     recover_unfinished(client, settings)
     log.info("Waiting for jobs on %s", settings.queue)
     while not stopping:
         process_next(client, settings)
+    quick.join(timeout=WAIT_SECONDS + 1)
     log.info("Stopped")
 
 

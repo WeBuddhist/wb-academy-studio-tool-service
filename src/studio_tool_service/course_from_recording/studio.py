@@ -97,6 +97,16 @@ class Studio:
         self._check(job_id, resp)
         return resp.json()
 
+    def rewritten(self, job_id: str, request_id: str, **answer) -> None:
+        """
+        The answer to the author's request ``request_id`` to combine or split lessons: ``lessons=`` the ones the AI
+        wrote (one per part), or ``error=`` why it couldn't. Raises JobStopped if Studio no longer waits for it
+        (e.g. the author started over).
+        """
+        resp = self.send("POST", job_id, attempts=len(RETRY_DELAYS) + 1, path="rewritten/",
+                         json={"id": request_id, **answer})
+        self._check(job_id, resp)
+
     @staticmethod
     def _check_token(job_id: str, resp: requests.Response) -> None:
         if resp.status_code in REFUSED_TOKEN:

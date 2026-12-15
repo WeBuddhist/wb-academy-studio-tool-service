@@ -58,6 +58,17 @@ class FakeStudio:
         self.written = lessons
         return {"status": "course_ready", "sections": ["block-v1:section-1"]}
 
+    def rewritten(self, job_id, request_id, **answer):
+        if self.stopped:
+            raise JobStopped(job_id, self.stopped)
+        self.answers.append({"id": request_id, **answer})
+
+    @property
+    def answers(self):
+        """The answers to the author's requests to combine or split lessons."""
+        self.__dict__.setdefault("_answers", [])
+        return self.__dict__["_answers"]
+
 
 class FakeStorage:
     def __init__(self, files=None):
@@ -159,7 +170,9 @@ def fakes(monkeypatch, tmp_path):
         studio, storage = studio or FakeStudio(job), storage or FakeStorage()
         monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
         monkeypatch.setattr(job_module, "Storage", lambda bucket: storage)
-        job_module.run(job["id"], config.load({**ENV, **(env or {})}))
+        # A request to write lessons again comes from the quick queue; everything else from the main one.
+        entry = job_module.rewrite if job.get("lesson_rewrite") else job_module.run
+        entry(job["id"], config.load({**ENV, **(env or {})}))
         return studio, storage
 
     return run
@@ -504,6 +517,7 @@ TRANSCRIBED = {"transcript": "3-transcript/transcript.txt", "transcript_json": "
 
 class FakeLLM:
     refuse = None  # an error to raise instead of answering
+    combined = {"title": "ཀ་ཁ།"}  # the title of a lesson written again
     calls = 0
     prompts = []
 
@@ -515,6 +529,8 @@ class FakeLLM:
         FakeLLM.prompts.append(prompt)
         if FakeLLM.refuse:
             raise FakeLLM.refuse
+        if schema is suggest.REWRITE_SCHEMA:
+            return {**FakeLLM.combined, "summary": "བསྡུས།", "key_points": ["ཀ"], "mcq": [], "reflection": ["བསམ།"]}
         if schema is suggest.OUTLINE_SCHEMA:
             return {"course_title": "སྤྱོད་འཇུག", "sections": [{"title": "ལེའུ།", "lessons": [
                 {"title": "ཀ", "first_line": 0, "last_line": 0},
@@ -545,7 +561,7 @@ def transcribed_storage(**files):
 @pytest.fixture
 def course_fakes(fakes, monkeypatch):
     monkeypatch.setattr(job_module, "LLM", FakeLLM)
-    FakeLLM.refuse, FakeLLM.calls, FakeLLM.prompts = None, 0, []
+    FakeLLM.refuse, FakeLLM.calls, FakeLLM.prompts, FakeLLM.combined = None, 0, [], {"title": "ཀ་ཁ།"}
     cut = []
 
     def mp3(sound, rate, dest):
@@ -701,3 +717,148 @@ def test_a_lesson_with_no_sound_of_the_teacher_is_named(course_fakes, monkeypatc
     assert studio.statuses()[-1] == "failed"
     assert "“སྐྱབས་འགྲོ།”" in studio.reports[-1]["error"]
     assert studio.written is None  # Studio wasn't asked to write a course missing a lesson's audio
+
+
+def combining(**changes):
+    """A job waiting for the author, who asked for the first section's two lessons to be combined."""
+    draft = a_draft()
+    draft["sections"][0]["title"] = "སྐྱབས་འགྲོའི་ལེའུ།"
+    first, second = draft["sections"][0]["lessons"]
+    place = {"id": "c0-3", "first_line": 0, "last_line": 3, "start": 0.0, "end": 70.0, "minutes": 1.2}
+    return a_job(status="course_draft_ready", results=TRANSCRIBED, course_draft=draft,
+                 lesson_rewrite={"id": "request-1", "kind": "combine", "originals": [first, second],
+                                 "parts": [place]}, **changes)
+
+
+def splitting():
+    """A job waiting for the author, who asked for a lesson over lines 0-3 to be split before line 1."""
+    draft = a_draft()
+    whole = {**draft["sections"][0]["lessons"][0], "id": "c0-3", "title": "ཀ་ཁ།", "last_line": 3, "end": 70.0}
+    draft["sections"][0]["lessons"] = [whole]
+    parts = [{"id": "p0-0", "first_line": 0, "last_line": 0, "start": 0.0, "end": 15.0, "minutes": 0.2},
+             {"id": "p1-3", "first_line": 1, "last_line": 3, "start": 15.0, "end": 70.0, "minutes": 0.9}]
+    return a_job(status="course_draft_ready", results=TRANSCRIBED, course_draft=draft,
+                 lesson_rewrite={"id": "request-2", "kind": "split", "originals": [whole], "parts": parts})
+
+
+WRITTEN = {"title": "ཀ་ཁ།", "summary": "བསྡུས།", "key_points": ["ཀ"], "mcq": [], "reflection": ["བསམ།"]}
+
+
+def test_two_lessons_are_written_again_as_one(course_fakes):
+    studio, storage = course_fakes(combining(), transcribed_storage())
+
+    assert studio.answers == [{"id": "request-1", "lessons": [WRITTEN]}]
+    # The job goes on waiting for the author: nothing else is reported or written.
+    assert studio.reports == [] and storage.files == transcribed_storage().files
+    asked = FakeLLM.prompts[0]
+    # From the teacher's words of both (lines 0 to 3), not the next lesson's (line 4).
+    assert "ཀ།\nཁ།" in asked and "ག།" not in asked
+    assert "སྐྱབས་འགྲོའི་ལེའུ།" in asked and "joined two lessons" in asked and FakeLLM.calls == 1
+
+
+def test_a_split_lesson_is_written_as_two(course_fakes):
+    studio, _ = course_fakes(splitting(), transcribed_storage())
+
+    assert studio.answers == [{"id": "request-2", "lessons": [WRITTEN, WRITTEN]}]
+    first, second = FakeLLM.prompts
+    # Each part from its own lines only.
+    assert "## The teacher's words\n\nཀ།" in first and "ཁ།" not in first.split("## The teacher's words")[1]
+    assert "## The teacher's words\n\nཁ།" in second and "ཀ།" not in second.split("## The teacher's words")[1]
+    assert "This is the first part" in first and "This is the second part" in second
+
+
+def test_two_lessons_with_the_line_between_them_moved_are_written_again(course_fakes):
+    job = combining()
+    first, second = job["lesson_rewrite"]["originals"]
+    job["lesson_rewrite"] = {
+        "id": "request-3", "kind": "move", "originals": [first, second],
+        "parts": [{"id": "p0-0", "first_line": 0, "last_line": 0, "start": 0.0, "end": 15.0, "minutes": 0.2},
+                  {"id": "p1-3", "first_line": 1, "last_line": 3, "start": 15.0, "end": 70.0, "minutes": 0.9}],
+    }
+    studio, _ = course_fakes(job, transcribed_storage())
+
+    assert studio.answers == [{"id": "request-3", "lessons": [WRITTEN, WRITTEN]}]
+    first_prompt, second_prompt = FakeLLM.prompts
+    assert "moved the line between two lessons" in first_prompt and "This is the first of the two" in first_prompt
+    assert "This is the second of the two" in second_prompt
+    # Each from its own lines: the teacher's line 0 in the first, line 1 in the second.
+    assert first_prompt.rstrip().endswith("ཀ།") and second_prompt.rstrip().endswith("ཁ།")
+
+
+def test_a_rewritten_lesson_with_english_is_asked_for_again(course_fakes):
+    FakeLLM.combined = {"title": "Refuge ཀ་ཁ།"}
+    studio, _ = course_fakes(combining(), transcribed_storage())
+    assert FakeLLM.calls == 2 and "Refuge" in FakeLLM.prompts[1]
+    assert studio.answers[0]["lessons"][0]["title"] == "Refuge ཀ་ཁ།"  # still English: the author can fix it
+
+
+def test_a_rewritten_lesson_without_a_title_gets_one(course_fakes):
+    FakeLLM.combined = {"title": "  "}
+    studio, _ = course_fakes(combining(), transcribed_storage())
+    assert studio.answers[0]["lessons"][0]["title"] == "ཀ ཀ"  # the two titles
+    studio, _ = course_fakes(splitting(), transcribed_storage())
+    assert [lesson["title"] for lesson in studio.answers[0]["lessons"]] == ["ཀ་ཁ།", "ཀ་ཁ།"]  # the lesson's own
+
+
+def test_when_the_model_fails_the_author_is_told_and_the_job_waits_on(course_fakes):
+    FakeLLM.refuse = LLMError("OpenRouter did not answer after 5 tries")
+    studio, _ = course_fakes(combining(), transcribed_storage())
+    assert studio.answers == [{"id": "request-1", "error": job_module.rewrite_message(LLMError("busy"))}]
+    assert "couldn't write" in studio.answers[0]["error"]
+    assert studio.reports == []
+
+    FakeLLM.refuse = LLMRefused(402, "Insufficient credits")
+    studio, _ = course_fakes(splitting(), transcribed_storage())
+    assert "run out of credit" in studio.answers[0]["error"]
+
+
+def test_rewriting_needs_an_openrouter_key_and_the_transcript(course_fakes):
+    studio, _ = course_fakes(combining(), transcribed_storage(), env={"OPENROUTER_API_KEY": ""})
+    assert "no OpenRouter key" in studio.answers[0]["error"]
+    studio, _ = course_fakes(combining(), FakeStorage())
+    assert studio.answers[0]["error"] == job_module.MISSING_TRANSCRIPT
+    assert FakeLLM.calls == 0
+
+
+def test_a_transcript_that_cant_be_read_just_now_is_still_answered(course_fakes):
+    # S3 failing (not a missing file): Studio hears back at once, not after it gives up on the request.
+    class FailingStorage(FakeStorage):
+        def read_json(self, key):
+            raise RuntimeError("S3 answered 503")
+
+    studio, _ = course_fakes(combining(), FailingStorage())
+    assert studio.answers == [{"id": "request-1", "error": job_module.REWRITE_ERROR}]
+    assert FakeLLM.calls == 0
+
+
+def test_an_unexpected_error_while_rewriting_is_a_plain_message(course_fakes, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(job_module, "rewritten_lesson", broken)
+    studio, _ = course_fakes(combining(), transcribed_storage())
+    assert studio.answers[0]["error"] == job_module.REWRITE_ERROR
+
+
+def test_lessons_studio_no_longer_waits_for_are_dropped(course_fakes):
+    studio = FakeStudio(combining())
+    studio.stopped = "cancelled"
+    course_fakes(combining(), transcribed_storage(), studio=studio)  # no error: nothing more to do
+    assert studio.answers == []
+
+
+def test_the_main_queue_leaves_lessons_to_write_again_to_the_quick_one(course_fakes, monkeypatch):
+    studio, _ = course_fakes(combining(), transcribed_storage())  # through rewrite: written
+    assert studio.answers and FakeLLM.calls == 1
+    studio = FakeStudio(combining())
+    monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
+    job_module.run("a101e248-9420-45f5-aa20-875e33df1f8a", config.load({**ENV, "OPENROUTER_API_KEY": "k"}))
+    assert studio.answers == [] and FakeLLM.calls == 1  # the main queue's run: waiting for the author, left alone
+
+
+def test_a_request_already_answered_is_left_alone(course_fakes, monkeypatch):
+    # Studio sends no request once it isn't waiting for one (answered, failed or timed out).
+    studio = FakeStudio({**combining(), "lesson_rewrite": None})
+    monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
+    job_module.rewrite("a101e248-9420-45f5-aa20-875e33df1f8a", config.load({**ENV, "OPENROUTER_API_KEY": "k"}))
+    assert studio.answers == [] and studio.reports == [] and FakeLLM.calls == 0

@@ -29,6 +29,11 @@ class Settings:
         return f"{self.queue}:processing"
 
     @property
+    def quick_queue(self) -> str:
+        """Short requests (lessons written again while the author waits), taken alongside the main queue."""
+        return f"{self.queue}:quick"
+
+    @property
     def later_queue(self) -> str:
         """Jobs that have to wait, set aside until they are due again (a sorted set: when -> job)."""
         return f"{self.queue}:later"

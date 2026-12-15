@@ -120,6 +120,14 @@ Studio refuses with `409` and `"status": "cancelled"`: it stops there, drops the
 Monlam, still records the minutes already sent (Studio accepts that one report), and deletes anything it
 wrote in the job's folder since, except `0-original/`, which is Studio's to handle.
 
+Once the course is written, Studio deletes the job's whole folder, the recording too: nothing reads it any
+more, since the course plays its clips from the public bucket (below), and adding another recording reads the
+course from Studio. The job's record stays. A finished job can't be started over keeping its recording, and
+redoing that recording means uploading it again.
+If deleting fails (S3 down, or refusing some files), the job keeps its list of files and the course is
+unaffected; `./manage.py cms delete_finished_recording_files` (`--dry-run` to list only) deletes what finished
+jobs still have, including jobs finished before Studio did this itself.
+
 The tool page looks up the latest job for the course and opens the screen for its status, so the author
 can leave and come back.
 
@@ -268,7 +276,7 @@ the links never expire:
         └── lesson-1-1_translator.mp3
 ```
 
-These files belong to the course: Start over never deletes them.
+These files belong to the course: neither Start over nor the clean-up after writing the course deletes them.
 
 ## Secrets and settings
 
