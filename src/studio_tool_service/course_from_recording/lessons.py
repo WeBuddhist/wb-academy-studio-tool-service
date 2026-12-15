@@ -3,8 +3,8 @@ Phase 2, step 2: cut each lesson's audio, as the pipeline's cut_unit_audio.py do
 
 For one lesson (a stretch of the recording), from the cleaned recording:
 
-    - the teacher and chanting go to the Tibetan track ("bo"), the translator to the translator track;
-      anyone else and the silences are left out;
+    - the teacher goes to the Tibetan track ("bo"), chanting and prayers to the recitation track, the translator
+      to the translator track; anyone else and the silences are left out;
     - each switch between voices is moved to the longest real pause within SNAP seconds, so no word is cut
       and none of the other language leaks in;
     - pieces closer than MERGE_GAP are joined into one, and pieces shorter than MIN_PIECE dropped (unless
@@ -35,7 +35,7 @@ MIN_OVERLAP = 1.0  # a turn must take up at least this much of the lesson to cou
 BITRATE = "64k"  # mono speech: about 0.5 MB a minute
 
 # Which track each voice goes to; voices not listed ("other", "no speech") are left out.
-TRACKS = {"teacher": "bo", "chanting": "bo", "translator": "translator"}
+TRACKS = {"teacher": "bo", "chanting": "recitation", "translator": "translator"}
 
 
 def turns_from_lines(lines: List[dict]) -> List[dict]:
@@ -120,8 +120,8 @@ def cut_lesson(clean: Path, speech: Path, clean_rate: int, turns: List[dict], st
     pauses = pieces.find_pauses(window) + lo if len(window) else np.zeros((0, 2))
     found = lesson_pieces(turns, start, end, pauses)
     if "bo" not in found:
-        # Only short bits of the teacher (or chanting) in this lesson: keep them all rather than none, since
-        # the course needs every lesson's Tibetan track.
+        # Only short bits of the teacher in this lesson: keep them all rather than none, since the course needs
+        # every lesson's Tibetan track.
         short = lesson_pieces(turns, start, end, pauses, min_overlap=0.0, min_piece=0.0)
         if "bo" in short:
             found["bo"] = short["bo"]

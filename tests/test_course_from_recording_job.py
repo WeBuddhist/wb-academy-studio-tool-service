@@ -33,11 +33,15 @@ class FakeStudio:
         self.stop_when = lambda fields: None
         self.unavailable_when = lambda fields: False
         self.read_error = None  # raised when the job is read
+        self.prayers = []  # the author's prayer texts, [{name, text}]
 
     def job(self, job_id):
         if self.read_error:
             raise self.read_error
         return self.data
+
+    def prayer_texts(self, job_id):
+        return self.prayers
 
     def report(self, job_id, attempts=None, **fields):
         if self.unavailable_when(fields):
@@ -216,6 +220,44 @@ def test_after_tagging_only_the_teacher_is_transcribed(fakes):
     assert any(line["speaker"] == "translator" and line["text"] is None for line in lines)
     assert studio.reports[-1]["results"]["transcript"] == "3-transcript/transcript.txt"
     assert any("transcribed_minutes" in r and r["transcribed_minutes"] > 0 for r in studio.reports)
+
+
+def test_without_prayer_texts_the_chanting_is_not_transcribed(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+
+    _, storage = fakes(a_job(speaker_labels={"1": "chanting", "2": "teacher"}), storage)
+
+    lines = storage.files[f"{FOLDER}/3-transcript/transcript.json"]
+    assert {line["speaker"] for line in lines if line["text"]} == {"teacher"}
+    assert not any("prayer" in line for line in lines)
+
+
+def test_with_prayer_texts_the_chanting_is_transcribed_and_matched(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    studio = FakeStudio(a_job(speaker_labels={"1": "chanting", "2": "teacher"}, prayer_count=1))
+    # What the fake Monlam hears, spelling fixed, is in the prayer.
+    studio.prayers = [{"name": "Heart Sutra", "text": "ཨོཾ། ཆོས་ཀྱི་གཏམ་བཟང་པོ། །སྙིང་པོ།"}]
+
+    _, storage = fakes(studio.data, storage, studio=studio)
+
+    lines = storage.files[f"{FOLDER}/3-transcript/transcript.json"]
+    chanting = [line for line in lines if line["speaker"] == "chanting"]
+    assert chanting and all(line["text"] == "ཆོས་ཀྱི་གཏམ།" for line in chanting)
+    assert all(line["prayer"]["name"] == "Heart Sutra" and line["prayer"]["text"] == "ཆོས་ཀྱི་གཏམ་"
+               for line in chanting)
+    assert all(line["warnings"] == [] for line in chanting)
+    assert all("prayer" not in line for line in lines if line["speaker"] == "teacher")
+    text = storage.files[f"{FOLDER}/3-transcript/transcript.txt"]
+    assert "(chanting · Heart Sutra) ཆོས་ཀྱི་གཏམ་" in text
+
+
+def test_with_prayer_texts_a_recording_of_only_chanting_still_needs_the_teacher(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    studio = FakeStudio(a_job(speaker_labels={"1": "chanting", "2": "chanting"}, prayer_count=1))
+
+    fakes(studio.data, storage, studio=studio)
+
+    assert studio.reports[-1]["error"] == "No teacher speech was found to transcribe."
 
 
 def test_a_retry_does_not_pay_twice_for_pieces_already_transcribed(fakes):
@@ -649,6 +691,28 @@ def test_the_approved_draft_is_cut_into_lessons_and_studio_writes_the_course(cou
     index = storage.files[f"{FOLDER}/5-lessons/lessons.json"]
     assert index["s1-l2"]["number"] == "1-2" and index["s1-l2"]["pieces"]["translator"][0][2] == "translator"
     assert FakeLLM.calls == 0
+
+
+def test_chanting_is_cut_into_a_recitation_track_of_its_own(course_fakes):
+    # Prayers from 15 to 25 s, then the teacher again: the second lesson gets three clips.
+    lines = [dict(line) for line in TRANSCRIPT]
+    lines[1:2] = [
+        {"start": 15.0, "end": 25.0, "speaker": "chanting", "text": None, "warnings": []},
+        {"start": 25.0, "end": 30.0, "speaker": "teacher", "text": "ཁ།", "warnings": []},
+    ]
+    storage = transcribed_storage(**{f"{FOLDER}/3-transcript/transcript.json": lines})
+
+    studio, storage = course_fakes(a_job(results=TRANSCRIBED, course_draft=a_draft(), course_approved=True), storage)
+
+    assert studio.written["s1-l2"] == {"tracks": {
+        "bo": "5-lessons/lesson-1-2_bo.mp3",
+        "recitation": "5-lessons/lesson-1-2_recitation.mp3",
+        "translator": "5-lessons/lesson-1-2_translator.mp3",
+    }}
+    assert storage.files[f"{FOLDER}/5-lessons/lesson-1-2_recitation.mp3"] == b"mp3"
+    pieces = storage.files[f"{FOLDER}/5-lessons/lessons.json"]["s1-l2"]["pieces"]
+    assert {voices for _, _, voices in pieces["recitation"]} == {"chanting"}
+    assert {voices for _, _, voices in pieces["bo"]} == {"teacher"}
 
 
 def test_cutting_continues_with_the_lessons_not_cut_yet(course_fakes):

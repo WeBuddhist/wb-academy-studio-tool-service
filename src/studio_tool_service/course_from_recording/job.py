@@ -3,6 +3,7 @@ Runs one recording through the "course from a recording" steps.
 
     Phase 1, up to the transcript:
         More than one speaker: find the voices -> pause for the author's tags -> clean -> transcribe the teacher
+                               (and the chanting, matched to the prayer texts, when the author uploaded any)
         One speaker:           clean -> transcribe
     Phase 2, the course (each run starts from the author's click in Studio):
         suggest a course (the AI model, through OpenRouter) -> pause while the author shapes it
@@ -29,7 +30,7 @@ from .. import audio
 from ..errors import TryLater
 from ..llm import LLM, LLMError, LLMRefused
 from ..storage import Storage
-from . import clean, lessons, pieces, transcript, voices
+from . import clean, lessons, pieces, prayers, transcript, voices
 from .monlam import Monlam, MonlamRefused, Transcriber
 from .studio import JobGone, JobStopped, Progress, Studio
 from .suggest import (
@@ -47,6 +48,8 @@ FIRST_SEND_SHARE = 0.9  # of the transcribing step's progress; the resend rounds
 # Downloading and decoding the recording is the first part of whichever step a run starts with.
 PREPARE_SHARE = 0.1
 TRANSCRIBED = {"teacher"}
+# With prayer texts from the author, the chanting is transcribed too, to match it to them (prayers.py).
+TRANSCRIBED_WITH_PRAYERS = {"teacher", "chanting"}
 
 # Paths inside the job's folder; Studio keeps results relative to it.
 ORIGINAL_FOLDER = "0-original/"
@@ -423,13 +426,14 @@ class RecordingJob:
         self.storage.upload(cleaned, self.key(CLEANED), "audio/flac")
         self.report(results={"clean": CLEANED})
 
-    # ---------- 3. transcribe the teacher ----------
+    # ---------- 3. transcribe the teacher (and the chanting, when there are prayer texts) ----------
 
     def transcribe(self, speech, pauses, turns: list) -> None:
         progress = self.start_step("transcribing")
 
-        plan = pieces.plan_pieces(speech, pauses, turns, TRANSCRIBED)
-        if not plan:
+        with_prayers = bool(self.job.get("prayer_count"))
+        plan = pieces.plan_pieces(speech, pauses, turns, TRANSCRIBED_WITH_PRAYERS if with_prayers else TRANSCRIBED)
+        if not any(piece["label"] == "teacher" for piece in plan):
             raise StepFailed("No teacher speech was found to transcribe.")
         transcriber = Transcriber(
             Monlam(self.settings.monlam_base_url, self.settings.monlam_api_key),
@@ -492,6 +496,8 @@ class RecordingJob:
             self.key(RAW_TXT), transcript.as_text(lines, "# What Monlam returned, before spelling fixes")
         )
         fixed = transcript.corrected(lines)
+        if with_prayers:
+            prayers.match(fixed, self.studio.prayer_texts(self.id))
         self.storage.write_json(self.key(TRANSCRIPT_JSON), fixed)
         self.storage.write_text(
             self.key(TRANSCRIPT_TXT), transcript.as_text(fixed, "# Transcript, Tibetan spelling fixed")
