@@ -23,6 +23,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
+from typing import List, Optional
 
 from .. import audio
 from ..errors import TryLater
@@ -222,27 +223,26 @@ def rewrite_lessons(job: dict, settings, studio: Studio, storage: Storage = None
     if not settings.openrouter_api_key:
         answer(error="Writing the course isn't set up on this server yet (no OpenRouter key).")
         return
-    storage = storage or Storage(settings.s3_bucket)
-    lines = storage.read_json(f"{job['folder']}/{TRANSCRIPT_JSON}")
-    if lines is None:
-        answer(error=MISSING_TRANSCRIPT)
-        return
-    draft = job.get("course_draft") or {}
-    context = job.get("course_context") or {}
-    section = next((item for item in draft.get("sections", [])
-                    if originals[0]["id"] in {lesson["id"] for lesson in item["lessons"]}), {})
-    if request["kind"] == "combine":
-        situations = [combined_situation(*originals)]
-        fallbacks = [f"{originals[0]['title']} {originals[1]['title']}"]
-    elif request["kind"] == "move":
-        situations = [moved_situation(*originals, number) for number in (1, 2)]
-        fallbacks = [originals[0]["title"], originals[1]["title"]]
-    else:
-        situations = [split_situation(originals[0], number) for number in (1, 2)]
-        fallbacks = [originals[0]["title"]] * 2
-    llm = LLM(settings.openrouter_api_key, settings.openrouter_model)
-    try:
-        written = [
+    def write() -> Optional[List[dict]]:
+        """The lessons written, one per part; None if the transcript is missing."""
+        lines = (storage or Storage(settings.s3_bucket)).read_json(f"{job['folder']}/{TRANSCRIPT_JSON}")
+        if lines is None:
+            return None
+        draft = job.get("course_draft") or {}
+        context = job.get("course_context") or {}
+        section = next((item for item in draft.get("sections", [])
+                        if originals[0]["id"] in {lesson["id"] for lesson in item["lessons"]}), {})
+        if request["kind"] == "combine":
+            situations = [combined_situation(*originals)]
+            fallbacks = [f"{originals[0]['title']} {originals[1]['title']}"]
+        elif request["kind"] == "move":
+            situations = [moved_situation(*originals, number) for number in (1, 2)]
+            fallbacks = [originals[0]["title"], originals[1]["title"]]
+        else:
+            situations = [split_situation(originals[0], number) for number in (1, 2)]
+            fallbacks = [originals[0]["title"]] * 2
+        llm = LLM(settings.openrouter_api_key, settings.openrouter_model)
+        return [
             rewritten_lesson(
                 # A course that already exists keeps its name.
                 llm, job["details"], context, context.get("course_name") or draft.get("course_title"),
@@ -250,6 +250,11 @@ def rewrite_lessons(job: dict, settings, studio: Studio, storage: Storage = None
             )
             for place, situation, fallback in zip(parts, situations, fallbacks)
         ]
+
+    # Everything that can fail is in here, reading the transcript too (e.g. S3 briefly failing), so Studio always
+    # hears back and the author isn't left waiting until it gives up on the request.
+    try:
+        written = write()
     except NoTeacherText:
         answer(error="The teacher says nothing in part of these subsections for SherabAI to write from.")
     except LLMError as error:
@@ -261,6 +266,9 @@ def rewrite_lessons(job: dict, settings, studio: Studio, storage: Storage = None
         log.exception("Job %s: writing lessons again failed", job["id"])
         answer(error=REWRITE_ERROR)
     else:
+        if written is None:
+            answer(error=MISSING_TRANSCRIPT)
+            return
         answer(lessons=written)
         log.info("Job %s: %s %s written again as %s", job["id"], request["kind"],
                  [lesson["id"] for lesson in originals], [place["id"] for place in parts])

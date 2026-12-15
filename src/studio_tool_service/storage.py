@@ -11,7 +11,9 @@ from botocore.exceptions import ClientError
 class Storage:
     def __init__(self, bucket: str, client=None):
         self.bucket = bucket
-        self.client = client or boto3.client("s3")
+        # A session of its own: boto3's shared default one isn't safe to make clients from in two threads at once
+        # (the worker's main and quick queues).
+        self.client = client or boto3.session.Session().client("s3")
 
     def exists(self, key: str) -> bool:
         try:

@@ -820,6 +820,17 @@ def test_rewriting_needs_an_openrouter_key_and_the_transcript(course_fakes):
     assert FakeLLM.calls == 0
 
 
+def test_a_transcript_that_cant_be_read_just_now_is_still_answered(course_fakes):
+    # S3 failing (not a missing file): Studio hears back at once, not after it gives up on the request.
+    class FailingStorage(FakeStorage):
+        def read_json(self, key):
+            raise RuntimeError("S3 answered 503")
+
+    studio, _ = course_fakes(combining(), FailingStorage())
+    assert studio.answers == [{"id": "request-1", "error": job_module.REWRITE_ERROR}]
+    assert FakeLLM.calls == 0
+
+
 def test_an_unexpected_error_while_rewriting_is_a_plain_message(course_fakes, monkeypatch):
     def broken(*args, **kwargs):
         raise RuntimeError("bug")
