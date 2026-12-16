@@ -7,6 +7,7 @@ import requests
 from studio_tool_service import audio, config
 from studio_tool_service.course_from_recording import job as job_module
 from studio_tool_service.course_from_recording import clean, suggest, voices
+from studio_tool_service.course_from_recording import monlam as monlam_module
 from studio_tool_service.course_from_recording.monlam import MonlamRefused
 from studio_tool_service.course_from_recording.studio import JobStopped, StudioUnavailable, TokenRefused
 from studio_tool_service.errors import TryLater
@@ -112,10 +113,13 @@ class FakeMonlam:
         pass
 
     refuse = None  # an HTTP status to refuse every request with
+    down_for = staticmethod(lambda key: False)  # which pieces Monlam answers 503 for (e.g. when it is down)
 
     def submit(self, wav, key):
         if FakeMonlam.refuse:
             raise MonlamRefused(FakeMonlam.refuse)
+        if FakeMonlam.down_for(key):
+            raise requests.HTTPError("503 Server Error: Service Unavailable")
         FakeMonlam.sent.append(key)
         return key
 
@@ -169,6 +173,8 @@ def fakes(monkeypatch, tmp_path):
     monkeypatch.setattr(audio, "cut_mp3", cut)
     monkeypatch.setattr(job_module, "Monlam", FakeMonlam)
     FakeMonlam.sent, FakeMonlam.refuse = [], None
+    FakeMonlam.down_for = staticmethod(lambda key: False)
+    monkeypatch.setattr(monlam_module.time, "sleep", lambda seconds: None)  # no waiting between Monlam retries
 
     def run(job, storage=None, env=None, studio=None):
         studio, storage = studio or FakeStudio(job), storage or FakeStorage()
@@ -470,7 +476,27 @@ def test_a_refused_monlam_key_stops_at_once_with_a_plain_reason(fakes):
     studio, _ = fakes(a_job(speaker_labels={"1": "teacher", "2": "translator"}), storage)
 
     assert studio.reports[-1]["status"] == "failed"
-    assert studio.reports[-1]["error"].startswith("Monlam refused this server's key")
+    assert studio.reports[-1]["error"].startswith("The speech-to-text service didn't accept our access key")
+
+
+def test_monlam_not_answering_at_all_is_explained_plainly(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    FakeMonlam.down_for = staticmethod(lambda key: True)
+
+    studio, _ = fakes(a_job(speaker_labels={"1": "teacher", "2": "translator"}), storage)
+
+    assert studio.reports[-1]["status"] == "failed"
+    assert studio.reports[-1]["error"] == job_module.MONLAM_DOWN
+    assert "503" not in studio.reports[-1]["error"]
+
+
+def test_only_some_parts_failing_says_the_rest_are_kept(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    FakeMonlam.down_for = staticmethod(lambda key: "-0001-" in key)  # the first piece only
+
+    studio, _ = fakes(a_job(speaker_labels={"1": "teacher", "2": "translator"}), storage)
+
+    assert studio.reports[-1]["error"] == job_module.MONLAM_PARTLY_FAILED
 
 
 def test_out_of_credit_says_so(fakes):

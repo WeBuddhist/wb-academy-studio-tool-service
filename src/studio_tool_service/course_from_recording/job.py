@@ -82,16 +82,19 @@ class StepFailed(Exception):
     """A failure the author can act on; the message is shown on the tool page."""
 
 
+# Why writing down the recording stopped, for the author: short and plain, no error codes (the log has those).
+MONLAM_DOWN = "The speech-to-text service isn't responding right now. Please try again later."
+MONLAM_PARTLY_FAILED = "Some parts couldn't be written down. Please try again; the finished parts are kept."
+
+
 def refusal_message(status: int) -> str:
     """Why Monlam refused, in words for the author."""
     if status in (401, 403):
-        return "Monlam refused this server's key. Ask an administrator to check the Monlam key, then try again."
+        return "The speech-to-text service didn't accept our access key. Please contact your administrator."
     if status == 402:
-        return "The Monlam account has run out of credit. Once it is topped up, try again."
-    return (
-        f"Monlam refused part of the recording (error {status}). Try again; if it happens again, ask for help. "
-        "The parts already done won't be sent (or paid for) again."
-    )
+        return "The speech-to-text service has run out of credit. Please contact your administrator."
+    log.warning("Monlam refused a piece with HTTP %s", status)
+    return "The speech-to-text service couldn't process part of the recording. Please try again."
 
 
 def llm_message(error: LLMError) -> str:
@@ -462,10 +465,9 @@ class RecordingJob:
                 sent_total[0] += batch_sent[0]
                 self.report(transcribed_minutes=round(minutes_before + sent_total[0] / 60, 2))
             if failed:
-                raise StepFailed(
-                    f"{len(failed)} parts of the recording could not be transcribed by Monlam. Try again: "
-                    "the parts already done won't be sent (or paid for) again."
-                )
+                # Nothing came back at all: Monlam is down (e.g. answering 503), rather than a few parts failing.
+                nothing_back = not any(results.get(piece["id"]) for piece in batch)
+                raise StepFailed(MONLAM_DOWN if nothing_back else MONLAM_PARTLY_FAILED)
 
         # Most of the step is the first sending; garbled pieces sent again in halves fill the rest.
         send(plan, 0.0, FIRST_SEND_SHARE)
