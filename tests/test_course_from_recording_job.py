@@ -564,6 +564,34 @@ def test_progress_never_goes_back_when_garbled_pieces_are_sent_again(fakes, monk
     assert progress == sorted(progress) and progress[-1] >= 90
 
 
+def test_only_the_teachers_garbled_pieces_are_sent_again(fakes, monkeypatch):
+    # Chanting repeats itself (a mantra), which looks garbled; sending it again would only cost more.
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    studio = FakeStudio(a_job(speaker_labels={"1": "chanting", "2": "teacher"}, prayer_count=1))
+    studio.prayers = [{"name": "Heart Sutra", "text": "ཨོཾ། ཆོས་ཀྱི་གཏམ་བཟང་པོ། །སྙིང་པོ།"}]
+    monkeypatch.setattr(
+        job_module.pieces, "is_garbled", lambda piece, result: not piece["id"].endswith(("a", "b"))
+    )
+
+    _, storage = fakes(studio.data, storage, studio=studio)
+
+    plan = storage.files[f"{FOLDER}/3-transcript/working/plan.json"]
+    halved = {piece["label"] for piece in plan if piece["id"].endswith(("a", "b"))}
+    assert halved == {"teacher"}
+
+
+def test_monlam_down_on_a_retry_says_so_though_earlier_parts_are_kept(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    labels = {"1": "teacher", "2": "translator"}
+    FakeMonlam.down_for = staticmethod(lambda key: "-0001-" in key)  # the first try: one piece fails
+    fakes(a_job(speaker_labels=labels), storage)
+    FakeMonlam.down_for = staticmethod(lambda key: True)  # then Monlam goes down
+
+    studio, _ = fakes(a_job(speaker_labels=labels), storage)
+
+    assert studio.reports[-1]["error"] == job_module.MONLAM_DOWN
+
+
 def _every_report(init):
     def no_throttle(self, *args, **kwargs):
         init(self, *args, **{**kwargs, "every_seconds": 0})

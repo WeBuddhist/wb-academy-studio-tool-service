@@ -5,11 +5,13 @@ import time
 
 from studio_tool_service.course_from_recording import prayers
 
-DEDICATION = "བྱང་ཆུབ་སེམས་མཆོག་རིན་པོ་ཆེ། །མ་སྐྱེས་པ་རྣམས་སྐྱེ་གྱུར་ཅིག །སྐྱེས་པ་ཉམས་པ་མེད་པ་ཡང་། །གོང་ནས་གོང་དུ་འཕེལ་བར་ཤོག །"
-REFUGE = "སངས་རྒྱས་ཆོས་དང་ཚོགས་ཀྱི་མཆོག་རྣམས་ལ། །བྱང་ཆུབ་བར་དུ་བདག་ནི་སྐྱབས་སུ་མཆི། །བདག་གིས་སྦྱིན་སོགས་བགྱིས་པའི་བསོད་ནམས་ཀྱིས། །འགྲོ་ལ་ཕན་ཕྱིར་སངས་རྒྱས་འགྲུབ་པར་ཤོག །"
+DEDICATION = ("བྱང་ཆུབ་སེམས་མཆོག་རིན་པོ་ཆེ། །མ་སྐྱེས་པ་རྣམས་སྐྱེ་གྱུར་ཅིག །"
+              "སྐྱེས་པ་ཉམས་པ་མེད་པ་ཡང་། །གོང་ནས་གོང་དུ་འཕེལ་བར་ཤོག །")
+REFUGE = ("སངས་རྒྱས་ཆོས་དང་ཚོགས་ཀྱི་མཆོག་རྣམས་ལ། །བྱང་ཆུབ་བར་དུ་བདག་ནི་སྐྱབས་སུ་མཆི། །"
+          "བདག་གིས་སྦྱིན་སོགས་བགྱིས་པའི་བསོད་ནམས་ཀྱིས། །འགྲོ་ལ་ཕན་ཕྱིར་སངས་རྒྱས་འགྲུབ་པར་ཤོག །")
 TEXTS = [{"name": "Dedication", "text": DEDICATION}, {"name": "Refuge", "text": REFUGE}]
-POOL = ["ཀ", "ཁ", "ག", "ང", "ཅ", "ཆ", "ཇ", "ཉ", "ཏ", "ཐ", "ད", "ན", "པ", "ཕ", "བ", "མ", "ཙ", "ཚ", "ཛ", "ཝ", "ཞ", "ཟ", "འ",
-        "ཡ", "ར", "ལ", "ཤ", "ས", "ཧ", "ཨ"]
+POOL = ["ཀ", "ཁ", "ག", "ང", "ཅ", "ཆ", "ཇ", "ཉ", "ཏ", "ཐ", "ད", "ན", "པ", "ཕ", "བ", "མ", "ཙ", "ཚ", "ཛ", "ཝ", "ཞ", "ཟ",
+        "འ", "ཡ", "ར", "ལ", "ཤ", "ས", "ཧ", "ཨ"]
 
 
 def chanting(*texts, speaker="chanting"):
@@ -23,10 +25,40 @@ def test_lines_chanted_as_written_get_the_prayer_with_its_punctuation():
     prayers.match(lines, TEXTS)
 
     assert [line["prayer"] for line in lines] == [
-        {"name": "Dedication", "text": "བྱང་ཆུབ་སེམས་མཆོག་རིན་པོ་ཆེ། །", "score": 1.0, "weak": False},
-        {"name": "Dedication", "text": "མ་སྐྱེས་པ་རྣམས་སྐྱེ་གྱུར་ཅིག །", "score": 1.0, "weak": False},
+        {"name": "Dedication", "text": "བྱང་ཆུབ་སེམས་མཆོག་རིན་པོ་ཆེ། །", "score": 1.0, "weak": False,
+         "verse_end": False},
+        {"name": "Dedication", "text": "མ་སྐྱེས་པ་རྣམས་སྐྱེ་གྱུར་ཅིག །", "score": 1.0, "weak": False,
+         "verse_end": False},
     ]
     assert [line["warnings"] for line in lines] == [[], []]  # Monlam's own warnings give way to the match
+
+
+def test_a_line_that_ends_a_verse_of_the_prayer_says_so():
+    # The prayer written one verse per line: the break after a verse isn't part of the text, so it is marked.
+    verses = DEDICATION.replace("ཅིག །", "ཅིག །\n")
+    lines = chanting("བྱང་ཆུབ་སེམས་མཆོག་རིན་པོ་ཆེ།", "མ་སྐྱེས་པ་རྣམས་སྐྱེ་གྱུར་ཅིག", "སྐྱེས་པ་ཉམས་པ་མེད་པ་ཡང་",
+                     "གོང་ནས་གོང་དུ་འཕེལ་བར་ཤོག")
+
+    prayers.match(lines, [{"name": "Dedication", "text": verses}])
+
+    assert [line["prayer"]["verse_end"] for line in lines] == [False, True, False, True]
+    assert lines[1]["prayer"]["text"] == "མ་སྐྱེས་པ་རྣམས་སྐྱེ་གྱུར་ཅིག །"
+
+
+def test_a_mantra_chanted_several_times_in_one_line_is_matched_once():
+    mantra = "ཨོཾ་མ་ཎི་པདྨེ་ཧཱུྃ།"
+    for times in (3, 5):
+        lines = chanting("་".join([mantra.rstrip("།")] * times))
+
+        prayers.match(lines, [{"name": "Mani", "text": f"སྤྱན་རས་གཟིགས་ལ་ཕྱག་འཚལ་ལོ། {mantra}"}])
+
+        assert lines[0]["prayer"]["text"] == mantra
+        assert lines[0]["prayer"]["score"] == 1.0 and not lines[0]["prayer"]["weak"]
+
+
+def test_the_stretches_of_a_prayer_in_a_line_are_shown_once_in_the_order_chanted():
+    # A stretch chanted again is left out; one carrying on from the one before is joined to it.
+    assert prayers.prayer_stretches([(5, 9), (5, 9), (10, 14), (6, 8), (30, 33)]) == [(5, 14), (30, 33)]
 
 
 def test_a_line_heard_with_mistakes_still_gets_the_prayer_as_written():

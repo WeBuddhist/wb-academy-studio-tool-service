@@ -465,18 +465,21 @@ class RecordingJob:
                 sent_total[0] += batch_sent[0]
                 self.report(transcribed_minutes=round(minutes_before + sent_total[0] / 60, 2))
             if failed:
-                # Nothing came back at all: Monlam is down (e.g. answering 503), rather than a few parts failing.
-                nothing_back = not any(results.get(piece["id"]) for piece in batch)
-                raise StepFailed(MONLAM_DOWN if nothing_back else MONLAM_PARTLY_FAILED)
+                # Nothing sent this time came back: Monlam is down (e.g. answering 503), rather than a few parts
+                # failing. (Parts written down on an earlier try are in ``results`` too, so they don't count.)
+                raise StepFailed(MONLAM_DOWN if batch_sent[0] == 0 else MONLAM_PARTLY_FAILED)
 
-        # Most of the step is the first sending; garbled pieces sent again in halves fill the rest.
+        # Most of the step is the first sending; garbled pieces sent again in halves fill the rest. Only the
+        # teacher's: chanting repeats itself (a mantra), which looks garbled but isn't, and its words come from the
+        # prayer texts anyway.
         send(plan, 0.0, FIRST_SEND_SHARE)
         resend_share = (1 - FIRST_SEND_SHARE) / RESPLIT_ROUNDS
         for round_number in range(RESPLIT_ROUNDS):
             garbled = [
                 p
                 for p in plan
-                if pieces.is_garbled(p, results[p["id"]].get("result") or {})
+                if p["label"] == "teacher"
+                and pieces.is_garbled(p, results[p["id"]].get("result") or {})
                 and p["end"] - p["start"] >= 2 * pieces.MIN_HALF
             ]
             if not garbled:

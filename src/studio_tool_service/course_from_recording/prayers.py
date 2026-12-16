@@ -18,12 +18,15 @@ How, for the chanting lines in order, a few lines at a time (a "chunk" of about 
     4. What is left of the chunk on either side (at least MIN_PART syllables) is aligned again, up to ROUNDS times:
        a chunk may hold the end of one prayer and the start of the next, a verse chanted twice, or a mantra
        chanted many times.
-    5. Each line takes the alignment covering most of its syllables; its heard syllables lead, along the alignment,
-       to a stretch of the prayer: that stretch, cut from the prayer's text, is the line's "prayer"."text".
+    5. Each line takes the prayer whose alignments cover most of its syllables (all of them: a mantra chanted
+       three times in one line is three alignments). Its heard syllables lead, along those alignments, to
+       stretches of the prayer: cut from the prayer's text, a stretch chanted again shown once, they are the
+       line's "prayer"."text"; its "verse_end" says whether the text ends a line of the prayer (the text itself
+       is trimmed).
 
-score = syllables matched (the same or one letter different) / heard syllables, for the alignment, times how much
-of the line the alignment covers. From GOOD the match is shown to learners; from WEAK to GOOD it is shown to the
-author to check; below WEAK the line has no prayer.
+score = syllables matched (the same or one letter different) / heard syllables, for the line's alignments to its
+prayer, times how much of the line they cover. From GOOD the match is shown to learners; from WEAK to GOOD it is
+shown to the author to check; below WEAK the line has no prayer.
 """
 
 import re
@@ -108,6 +111,12 @@ class Prayer:
         start, end = self.spans[first][1], self.spans[last][2]
         end += len(PUNCTUATION.match(self.text, end).group())
         return self.text[start:end].strip()
+
+    def ends_verse(self, last: int) -> bool:
+        """Whether syllable ``last`` ends a line of the prayer: a line break or the end of the text follows."""
+        end = self.spans[last][2]
+        end += len(PUNCTUATION.match(self.text, end).group())
+        return end >= len(self.text) or self.text[end] in "\r\n"
 
 
 class Alignment:
@@ -221,26 +230,61 @@ def chunks(lines: List[dict]) -> List[List[Tuple[dict, List[str]]]]:
 
 
 def place_line(heard_range: range, alignments: List[Alignment]) -> Optional[dict]:
-    """The line's prayer, from the alignment covering most of its heard syllables (``heard_range``, chunk indices)."""
+    """
+    The line's prayer: the one whose alignments cover most of its heard syllables (``heard_range``, chunk
+    indices). Every alignment to that prayer in the line counts: a mantra chanted three times in one line is
+    three alignments, and the line gets the mantra once.
+    """
     if not heard_range:
         return None
-    best, covered = None, 0
+    found: Dict[int, dict] = {}  # per prayer: its alignments' heard syllables in the line, and their quality
     for alignment in alignments:
-        count = sum(1 for index in heard_range if index in alignment.pairs)
-        if count > covered:
-            best, covered = alignment, count
-    if best is None:
+        inside = [index for index in heard_range if index in alignment.pairs]
+        if inside:
+            entry = found.setdefault(id(alignment.prayer), {"prayer": alignment.prayer, "covered": 0, "matched": 0.0,
+                                                            "stretches": []})
+            entry["covered"] += len(inside)
+            entry["matched"] += alignment.quality * len(inside)
+            positions = [alignment.pairs[index] for index in inside]
+            entry["stretches"].append((inside[0], min(positions), max(positions)))
+    if not found:
         return None
-    positions = [best.pairs[index] for index in heard_range if index in best.pairs]
-    score = round(best.quality * covered / len(heard_range), 2)
+    best = max(found.values(), key=lambda entry: entry["covered"])
+    score = round(best["matched"] / len(heard_range), 2)
     if score < WEAK:
         return None
+    prayer = best["prayer"]
+    stretches = prayer_stretches([(first, last) for _, first, last in sorted(best["stretches"])])
+    text = ""
+    for number, (first, last) in enumerate(stretches):
+        if number:
+            text += "\n" if prayer.ends_verse(stretches[number - 1][1]) else " "
+        text += prayer.cut(first, last)
     return {
-        "name": best.prayer.name,
-        "text": best.prayer.cut(min(positions), max(positions)),
+        "name": prayer.name,
+        "text": text,
+        # The text ends a verse: the course puts the next line's text on a line of its own.
+        "verse_end": prayer.ends_verse(stretches[-1][1]),
         "score": score,
         "weak": score < GOOD,
     }
+
+
+def prayer_stretches(stretches: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """
+    The stretches of a prayer chanted in a line, in the order chanted ([(first, last)] syllables), as few as can
+    show them: one chanted again (a mantra, a verse repeated) is left out, and one that carries on from the
+    one before is joined to it.
+    """
+    shown: List[Tuple[int, int]] = []
+    for first, last in stretches:
+        if any(seen_first <= first and last <= seen_last for seen_first, seen_last in shown):
+            continue
+        if shown and shown[-1][0] <= first <= shown[-1][1] + 1:
+            shown[-1] = (shown[-1][0], max(last, shown[-1][1]))
+        else:
+            shown.append((first, last))
+    return shown
 
 
 def match(lines: List[dict], prayer_texts: List[dict]) -> None:
