@@ -3,6 +3,7 @@ Runs one recording through the "course from a recording" steps.
 
     Phase 1, up to the transcript:
         More than one speaker: find the voices -> pause for the author's tags -> clean -> transcribe the teacher
+                               (and the chanting, matched to the prayer texts, when the author uploaded any)
         One speaker:           clean -> transcribe
     Phase 2, the course (each run starts from the author's click in Studio):
         suggest a course (the AI model, through OpenRouter) -> pause while the author shapes it
@@ -29,7 +30,7 @@ from .. import audio
 from ..errors import TryLater
 from ..llm import LLM, LLMError, LLMRefused
 from ..storage import Storage
-from . import clean, lessons, pieces, transcript, voices
+from . import clean, lessons, pieces, prayers, transcript, voices
 from .monlam import Monlam, MonlamRefused, Transcriber
 from .studio import JobGone, JobStopped, Progress, Studio
 from .suggest import (
@@ -47,6 +48,8 @@ FIRST_SEND_SHARE = 0.9  # of the transcribing step's progress; the resend rounds
 # Downloading and decoding the recording is the first part of whichever step a run starts with.
 PREPARE_SHARE = 0.1
 TRANSCRIBED = {"teacher"}
+# With prayer texts from the author, the chanting is transcribed too, to match it to them (prayers.py).
+TRANSCRIBED_WITH_PRAYERS = {"teacher", "chanting"}
 
 # Paths inside the job's folder; Studio keeps results relative to it.
 ORIGINAL_FOLDER = "0-original/"
@@ -79,16 +82,19 @@ class StepFailed(Exception):
     """A failure the author can act on; the message is shown on the tool page."""
 
 
+# Why writing down the recording stopped, for the author: short and plain, no error codes (the log has those).
+MONLAM_DOWN = "The speech-to-text service isn't responding right now. Please try again later."
+MONLAM_PARTLY_FAILED = "Some parts couldn't be written down. Please try again; the finished parts are kept."
+
+
 def refusal_message(status: int) -> str:
     """Why Monlam refused, in words for the author."""
     if status in (401, 403):
-        return "Monlam refused this server's key. Ask an administrator to check the Monlam key, then try again."
+        return "The speech-to-text service didn't accept our access key. Please contact your administrator."
     if status == 402:
-        return "The Monlam account has run out of credit. Once it is topped up, try again."
-    return (
-        f"Monlam refused part of the recording (error {status}). Try again; if it happens again, ask for help. "
-        "The parts already done won't be sent (or paid for) again."
-    )
+        return "The speech-to-text service has run out of credit. Please contact your administrator."
+    log.warning("Monlam refused a piece with HTTP %s", status)
+    return "The speech-to-text service couldn't process part of the recording. Please try again."
 
 
 def llm_message(error: LLMError) -> str:
@@ -423,13 +429,14 @@ class RecordingJob:
         self.storage.upload(cleaned, self.key(CLEANED), "audio/flac")
         self.report(results={"clean": CLEANED})
 
-    # ---------- 3. transcribe the teacher ----------
+    # ---------- 3. transcribe the teacher (and the chanting, when there are prayer texts) ----------
 
     def transcribe(self, speech, pauses, turns: list) -> None:
         progress = self.start_step("transcribing")
 
-        plan = pieces.plan_pieces(speech, pauses, turns, TRANSCRIBED)
-        if not plan:
+        with_prayers = bool(self.job.get("prayer_count"))
+        plan = pieces.plan_pieces(speech, pauses, turns, TRANSCRIBED_WITH_PRAYERS if with_prayers else TRANSCRIBED)
+        if not any(piece["label"] == "teacher" for piece in plan):
             raise StepFailed("No teacher speech was found to transcribe.")
         transcriber = Transcriber(
             Monlam(self.settings.monlam_base_url, self.settings.monlam_api_key),
@@ -458,19 +465,21 @@ class RecordingJob:
                 sent_total[0] += batch_sent[0]
                 self.report(transcribed_minutes=round(minutes_before + sent_total[0] / 60, 2))
             if failed:
-                raise StepFailed(
-                    f"{len(failed)} parts of the recording could not be transcribed by Monlam. Try again: "
-                    "the parts already done won't be sent (or paid for) again."
-                )
+                # Nothing sent this time came back: Monlam is down (e.g. answering 503), rather than a few parts
+                # failing. (Parts written down on an earlier try are in ``results`` too, so they don't count.)
+                raise StepFailed(MONLAM_DOWN if batch_sent[0] == 0 else MONLAM_PARTLY_FAILED)
 
-        # Most of the step is the first sending; garbled pieces sent again in halves fill the rest.
+        # Most of the step is the first sending; garbled pieces sent again in halves fill the rest. Only the
+        # teacher's: chanting repeats itself (a mantra), which looks garbled but isn't, and its words come from the
+        # prayer texts anyway.
         send(plan, 0.0, FIRST_SEND_SHARE)
         resend_share = (1 - FIRST_SEND_SHARE) / RESPLIT_ROUNDS
         for round_number in range(RESPLIT_ROUNDS):
             garbled = [
                 p
                 for p in plan
-                if pieces.is_garbled(p, results[p["id"]].get("result") or {})
+                if p["label"] == "teacher"
+                and pieces.is_garbled(p, results[p["id"]].get("result") or {})
                 and p["end"] - p["start"] >= 2 * pieces.MIN_HALF
             ]
             if not garbled:
@@ -492,6 +501,8 @@ class RecordingJob:
             self.key(RAW_TXT), transcript.as_text(lines, "# What Monlam returned, before spelling fixes")
         )
         fixed = transcript.corrected(lines)
+        if with_prayers:
+            prayers.match(fixed, self.studio.prayer_texts(self.id))
         self.storage.write_json(self.key(TRANSCRIPT_JSON), fixed)
         self.storage.write_text(
             self.key(TRANSCRIPT_TXT), transcript.as_text(fixed, "# Transcript, Tibetan spelling fixed")

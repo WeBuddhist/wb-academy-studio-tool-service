@@ -77,6 +77,12 @@ class Studio:
         resp.raise_for_status()
         return resp.json()
 
+    def prayer_texts(self, job_id: str) -> list:
+        """The texts of the prayers recited in the recording, from the author's files: [{"name", "text"}]."""
+        resp = self.send("GET", job_id, attempts=len(RETRY_DELAYS) + 1, path="prayers/")
+        self._check(job_id, resp)
+        return resp.json()
+
     def report(self, job_id: str, attempts: int = len(RETRY_DELAYS) + 1, **fields) -> None:
         """
         Status, progress, results, ... A refused report (the job was started over, deleted or is no longer
