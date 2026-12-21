@@ -15,20 +15,48 @@ $situation
 
 ## The task
 
-Write, in Tibetan, for a learner who has just listened to this lesson:
+Write the title and the content for this lesson, in Tibetan. Write for a learner who has just listened to the
+lesson. Use only what the teacher says in "The teacher's words" at the end.
 
-- `title`: a short title for the lesson, a few words, without a number in front.
-- `summary`: 2 to 4 sentences on what this lesson teaches.
-- `key_points`: 3 to 5 key points, each one short sentence.
-- `mcq`: 2 or 3 multiple-choice questions that check the learner understood this lesson. Each has 3 or 4
-  `options`, all different, with exactly one right answer; `answer` is the position of the right option,
-  counting from 0. The other options are plausible but clearly wrong for someone who listened. `explanation`
-  says in one sentence why the answer is right, from the teaching. Ask only about what this lesson says.
-- `reflection`: 3 open questions for the learner to reflect on, about how this teaching applies to their own
-  mind and life. These have no right answer.
+## Title
 
-When the course already has lessons (above), the learner has studied them: write as for someone continuing
-the course, and don't explain again what an earlier lesson covered unless this teacher goes over it here.
+- `title`: write a short title, a few words, that says what this lesson teaches.
+- Do not put a number in front of the title.
+
+## Summary and key points
+
+- `summary`: write 2 to 4 sentences on what this lesson teaches.
+- `key_points`: write 3 to 5 key points. Make each key point one short sentence.
+
+## Multiple-choice questions
+
+Write 2 or 3 questions in `mcq`. Each question checks that the learner understood this lesson.
+
+- Ask only about what this lesson says.
+- Give each question 3 or 4 `options`. Make every option different.
+- Make exactly one option right. Make the other options sound possible, but clearly wrong to a learner who
+  listened.
+- Do not use "all of the above" or "none of the above" as an option.
+- `answer` is the position of the right option, counting from 0. For example, `answer` is 2 when the third
+  option is right.
+- Put the right option in a different position in different questions.
+- `explanation`: say in one sentence why the answer is right, from the teaching.
+
+## Reflection questions
+
+Write 3 open questions in `reflection`. Each question asks the learner how this teaching applies to their own
+mind and life. These questions have no right answer.
+
+## Short or practical lessons
+
+Some lessons hold only prayers, greetings, or announcements. For a lesson like this, write a short summary and
+key points about what is said. Ask questions only about what is said.
+
+## When the course already has lessons
+
+"The course so far" above shows the lessons that the learner has already studied. Write for a learner who
+continues the course. Do not explain again what an earlier lesson covered, unless the teacher goes over it in
+this lesson.
 
 ## The teacher's words
 
