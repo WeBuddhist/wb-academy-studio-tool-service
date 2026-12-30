@@ -3,10 +3,13 @@ Runs one recording through the "course from a recording" steps.
 
     Phase 1, up to the transcript:
         More than one speaker: find the voices -> pause for the author's tags -> clean -> transcribe the teacher
+                               (and the chanting, matched to the prayer texts, when the author uploaded any)
         One speaker:           clean -> transcribe
     Phase 2, the course (each run starts from the author's click in Studio):
         suggest a course (the AI model, through OpenRouter) -> pause while the author shapes it
         cut the lesson audio -> Studio writes the course
+    While the author shapes it, they may ask for two lessons to be combined, or one to be split: the AI writes them
+    again (rewrite, from the worker's quick queue), and the job goes on waiting for the author.
 
 What a run does follows from what is already done: an approved draft -> cut the audio and write the course;
 a transcript -> suggest the course; otherwise phase 1. Every step's result goes to S3 under the job's folder
@@ -21,14 +24,19 @@ import logging
 import os
 import tempfile
 from pathlib import Path
+from typing import List, Optional
 
 from .. import audio
+from ..errors import TryLater
 from ..llm import LLM, LLMError, LLMRefused
 from ..storage import Storage
-from . import clean, lessons, pieces, transcript, voices
+from . import clean, lessons, pieces, prayers, transcript, voices
 from .monlam import Monlam, MonlamRefused, Transcriber
-from .studio import JobGone, JobStopped, Progress, Studio, StudioUnavailable
-from .suggest import SUGGESTION, NoTeacherText, OutlineProblem, Suggester
+from .studio import JobGone, JobStopped, Progress, Studio
+from .suggest import (
+    SUGGESTION, NoTeacherText, OutlineProblem, Suggester, combined_situation, moved_situation, rewritten_lesson,
+    split_situation,
+)
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +48,8 @@ FIRST_SEND_SHARE = 0.9  # of the transcribing step's progress; the resend rounds
 # Downloading and decoding the recording is the first part of whichever step a run starts with.
 PREPARE_SHARE = 0.1
 TRANSCRIBED = {"teacher"}
+# With prayer texts from the author, the chanting is transcribed too, to match it to them (prayers.py).
+TRANSCRIBED_WITH_PRAYERS = {"teacher", "chanting"}
 
 # Paths inside the job's folder; Studio keeps results relative to it.
 ORIGINAL_FOLDER = "0-original/"
@@ -61,6 +71,10 @@ RUNNABLE = ("queued", "finding_speakers", "cleaning", "transcribing", "suggestin
 CUT_SHARE = 0.95  # of the cutting step's progress; telling Studio to write the course is the rest
 
 GENERIC_ERROR = "Something went wrong while processing the recording. Try again; if it stops again, ask for help."
+GAVE_UP = (
+    "Studio kept failing while this recording was processed. Try again; the finished steps are kept. "
+    "If it stops again, ask for help."
+)
 MISSING_TRANSCRIPT = "The transcript is missing. Start over to transcribe the recording again."
 
 
@@ -68,16 +82,19 @@ class StepFailed(Exception):
     """A failure the author can act on; the message is shown on the tool page."""
 
 
+# Why writing down the recording stopped, for the author: short and plain, no error codes (the log has those).
+MONLAM_DOWN = "The speech-to-text service isn't responding right now. Please try again later."
+MONLAM_PARTLY_FAILED = "Some parts couldn't be written down. Please try again; the finished parts are kept."
+
+
 def refusal_message(status: int) -> str:
     """Why Monlam refused, in words for the author."""
     if status in (401, 403):
-        return "Monlam refused this server's key. Ask an administrator to check the Monlam key, then try again."
+        return "The speech-to-text service didn't accept our access key. Please contact your administrator."
     if status == 402:
-        return "The Monlam account has run out of credit. Once it is topped up, try again."
-    return (
-        f"Monlam refused part of the recording (error {status}). Try again; if it happens again, ask for help. "
-        "The parts already done won't be sent (or paid for) again."
-    )
+        return "The speech-to-text service has run out of credit. Please contact your administrator."
+    log.warning("Monlam refused a piece with HTTP %s", status)
+    return "The speech-to-text service couldn't process part of the recording. Please try again."
 
 
 def llm_message(error: LLMError) -> str:
@@ -100,23 +117,60 @@ def llm_message(error: LLMError) -> str:
     )
 
 
+def report_failure(studio: Studio, job_id: str, message: str) -> None:
+    """Mark the job failed in Studio, so the author sees why and gets Retry. A job Studio stopped is left as it is."""
+    try:
+        studio.report(job_id, status="failed", error=message)
+    except (JobStopped, JobGone) as stop:
+        log.warning("Job %s: Studio did not take the failure (%s)", job_id, stop)
+
+
+def give_up(job_id: str, settings, reason: str) -> None:
+    """
+    Called by the worker when the job kept having to wait, e.g. Studio answering 500 whenever this one job is
+    read: mark it failed, so the author sees it and can Retry instead of it waiting on the queue for good.
+    Raises TryLater (via the report) when Studio can't be told yet either.
+    """
+    log.warning("Job %s: giving up after waiting too many times (%s)", job_id, reason)
+    report_failure(Studio(settings.cms_url, settings.service_token), job_id, GAVE_UP)
+
+
 def run(job_id: str, settings) -> None:
     """Entry point for the worker: one queue entry "course_from_recording:<job id>"."""
     studio = Studio(settings.cms_url, settings.service_token)
     try:
         job = studio.job(job_id)
+        status = job["status"]
     except JobGone:
         log.warning("Job %s no longer exists in Studio; nothing to do", job_id)
         return
+    except TryLater:
+        raise  # Studio unreachable or refusing the token: the worker keeps the job on the queue
+    except Exception:  # noqa: BLE001 - an answer this run can't use (e.g. a 400, or no status in it)
+        # Without this the job would leave the queue while Studio still shows it queued, with no Retry button.
+        log.exception("Job %s: Studio's answer when the job was read could not be used", job_id)
+        report_failure(studio, job_id, GENERIC_ERROR)
+        return
     # A running status here means the service stopped halfway (e.g. a restart) and put the job back on
     # the queue: carry on with it. Anything else (waiting for the author, done, failed) is left alone.
-    if job["status"] not in RUNNABLE:
-        log.warning("Job %s is %s; nothing to do", job_id, job["status"])
+    if status not in RUNNABLE:
+        log.warning("Job %s is %s; nothing to do", job_id, status)
         return
     storage = Storage(settings.s3_bucket)
     try:
-        with tempfile.TemporaryDirectory(prefix="recording-") as tmp:
-            RecordingJob(job, settings, studio, storage, Path(tmp)).run()
+        try:
+            with tempfile.TemporaryDirectory(prefix="recording-") as tmp:
+                RecordingJob(job, settings, studio, storage, Path(tmp)).run()
+        except (JobStopped, JobGone, TryLater):
+            # TryLater is not the job's fault: the worker sets the job aside, and it continues from its last step.
+            raise
+        except StepFailed as error:
+            log.warning("Job %s failed: %s", job_id, error)
+            studio.report(job_id, status="failed", error=str(error))
+        except Exception:  # noqa: BLE001 - the author sees a plain message; the details are in the log
+            log.exception("Job %s failed", job_id)
+            studio.report(job_id, status="failed", error=GENERIC_ERROR)
+    # Also when Studio refuses the failure report: the author started over while the step was failing.
     except (JobStopped, JobGone) as stop:
         if isinstance(stop, JobStopped) and stop.status != "cancelled":
             log.warning("Job %s stopped: Studio refused its report (%s)", job_id, stop)
@@ -125,14 +179,105 @@ def run(job_id: str, settings) -> None:
         # recording, unless kept), so remove what this run wrote since; the recording is Studio's to handle.
         deleted = storage.delete_folder(job["folder"], keep=ORIGINAL_FOLDER)
         log.info("Job %s: the author started over; stopped and deleted %s files written since", job_id, deleted)
-    except StudioUnavailable:
-        raise  # not the job's fault: the worker puts it back on the queue, and it continues from its last step
-    except StepFailed as error:
-        log.warning("Job %s failed: %s", job_id, error)
-        studio.report(job_id, status="failed", error=str(error))
+
+
+REWRITE_ERROR = "Something went wrong while SherabAI wrote these subsections. Try again."
+
+
+def rewrite_message(error: LLMError) -> str:
+    """Why the AI model couldn't write the lessons again, in words for the author."""
+    if isinstance(error, LLMRefused) and error.status in (401, 402, 403):
+        return llm_message(error)
+    return "SherabAI couldn't write these subsections just now. Try again in a few minutes."
+
+
+def rewrite(job_id: str, settings) -> None:
+    """
+    Entry point for the worker's quick queue: the author, shaping the course, asked for lessons to be combined or
+    split. Only that is done here, and the job stays waiting for the author; the long steps are run() on the main
+    queue, so this never waits behind them.
+    """
+    studio = Studio(settings.cms_url, settings.service_token)
+    try:
+        job = studio.job(job_id)
+    except JobGone:
+        log.warning("Job %s no longer exists in Studio; nothing to do", job_id)
+        return
+    if job.get("status") != "course_draft_ready" or not job.get("lesson_rewrite"):
+        log.warning("Job %s has no lessons waiting to be written again; nothing to do", job_id)
+        return
+    rewrite_lessons(job, settings, studio)
+
+
+def rewrite_lessons(job: dict, settings, studio: Studio, storage: Storage = None) -> None:
+    """
+    Write the lessons the author asked to combine (two into one), split (one into two) or move the line between (two
+    into two) again, one per part, and
+    send them to Studio (or why they couldn't be). A failure here is only this request's: the job itself goes on
+    waiting for the author, who can ask again.
+    """
+    request = job["lesson_rewrite"]
+    originals, parts = request["originals"], request["parts"]
+
+    def answer(**fields) -> None:
+        try:
+            studio.rewritten(job["id"], request["id"], **fields)
+        except (JobStopped, JobGone) as stop:
+            # The author started over, or Studio stopped waiting for it (it took too long).
+            log.warning("Job %s: Studio did not take the lessons written again (%s)", job["id"], stop)
+
+    if not settings.openrouter_api_key:
+        answer(error="Writing the course isn't set up on this server yet (no OpenRouter key).")
+        return
+    def write() -> Optional[List[dict]]:
+        """The lessons written, one per part; None if the transcript is missing."""
+        lines = (storage or Storage(settings.s3_bucket)).read_json(f"{job['folder']}/{TRANSCRIPT_JSON}")
+        if lines is None:
+            return None
+        draft = job.get("course_draft") or {}
+        context = job.get("course_context") or {}
+        section = next((item for item in draft.get("sections", [])
+                        if originals[0]["id"] in {lesson["id"] for lesson in item["lessons"]}), {})
+        if request["kind"] == "combine":
+            situations = [combined_situation(*originals)]
+            fallbacks = [f"{originals[0]['title']} {originals[1]['title']}"]
+        elif request["kind"] == "move":
+            situations = [moved_situation(*originals, number) for number in (1, 2)]
+            fallbacks = [originals[0]["title"], originals[1]["title"]]
+        else:
+            situations = [split_situation(originals[0], number) for number in (1, 2)]
+            fallbacks = [originals[0]["title"]] * 2
+        llm = LLM(settings.openrouter_api_key, settings.openrouter_model)
+        return [
+            rewritten_lesson(
+                # A course that already exists keeps its name.
+                llm, job["details"], context, context.get("course_name") or draft.get("course_title"),
+                section.get("title"), place, situation, lines, job.get("transcript_edits") or {}, fallback,
+            )
+            for place, situation, fallback in zip(parts, situations, fallbacks)
+        ]
+
+    # Everything that can fail is in here, reading the transcript too (e.g. S3 briefly failing), so Studio always
+    # hears back and the author isn't left waiting until it gives up on the request.
+    try:
+        written = write()
+    except NoTeacherText:
+        answer(error="The teacher says nothing in part of these subsections for SherabAI to write from.")
+    except LLMError as error:
+        log.warning("Job %s: %s", job["id"], error)
+        answer(error=rewrite_message(error))
+    except TryLater:
+        raise
     except Exception:  # noqa: BLE001 - the author sees a plain message; the details are in the log
-        log.exception("Job %s failed", job_id)
-        studio.report(job_id, status="failed", error=GENERIC_ERROR)
+        log.exception("Job %s: writing lessons again failed", job["id"])
+        answer(error=REWRITE_ERROR)
+    else:
+        if written is None:
+            answer(error=MISSING_TRANSCRIPT)
+            return
+        answer(lessons=written)
+        log.info("Job %s: %s %s written again as %s", job["id"], request["kind"],
+                 [lesson["id"] for lesson in originals], [place["id"] for place in parts])
 
 
 class RecordingJob:
@@ -284,13 +429,14 @@ class RecordingJob:
         self.storage.upload(cleaned, self.key(CLEANED), "audio/flac")
         self.report(results={"clean": CLEANED})
 
-    # ---------- 3. transcribe the teacher ----------
+    # ---------- 3. transcribe the teacher (and the chanting, when there are prayer texts) ----------
 
     def transcribe(self, speech, pauses, turns: list) -> None:
         progress = self.start_step("transcribing")
 
-        plan = pieces.plan_pieces(speech, pauses, turns, TRANSCRIBED)
-        if not plan:
+        with_prayers = bool(self.job.get("prayer_count"))
+        plan = pieces.plan_pieces(speech, pauses, turns, TRANSCRIBED_WITH_PRAYERS if with_prayers else TRANSCRIBED)
+        if not any(piece["label"] == "teacher" for piece in plan):
             raise StepFailed("No teacher speech was found to transcribe.")
         transcriber = Transcriber(
             Monlam(self.settings.monlam_base_url, self.settings.monlam_api_key),
@@ -319,19 +465,21 @@ class RecordingJob:
                 sent_total[0] += batch_sent[0]
                 self.report(transcribed_minutes=round(minutes_before + sent_total[0] / 60, 2))
             if failed:
-                raise StepFailed(
-                    f"{len(failed)} parts of the recording could not be transcribed by Monlam. Try again: "
-                    "the parts already done won't be sent (or paid for) again."
-                )
+                # Nothing sent this time came back: Monlam is down (e.g. answering 503), rather than a few parts
+                # failing. (Parts written down on an earlier try are in ``results`` too, so they don't count.)
+                raise StepFailed(MONLAM_DOWN if batch_sent[0] == 0 else MONLAM_PARTLY_FAILED)
 
-        # Most of the step is the first sending; garbled pieces sent again in halves fill the rest.
+        # Most of the step is the first sending; garbled pieces sent again in halves fill the rest. Only the
+        # teacher's: chanting repeats itself (a mantra), which looks garbled but isn't, and its words come from the
+        # prayer texts anyway.
         send(plan, 0.0, FIRST_SEND_SHARE)
         resend_share = (1 - FIRST_SEND_SHARE) / RESPLIT_ROUNDS
         for round_number in range(RESPLIT_ROUNDS):
             garbled = [
                 p
                 for p in plan
-                if pieces.is_garbled(p, results[p["id"]].get("result") or {})
+                if p["label"] == "teacher"
+                and pieces.is_garbled(p, results[p["id"]].get("result") or {})
                 and p["end"] - p["start"] >= 2 * pieces.MIN_HALF
             ]
             if not garbled:
@@ -353,6 +501,8 @@ class RecordingJob:
             self.key(RAW_TXT), transcript.as_text(lines, "# What Monlam returned, before spelling fixes")
         )
         fixed = transcript.corrected(lines)
+        if with_prayers:
+            prayers.match(fixed, self.studio.prayer_texts(self.id))
         self.storage.write_json(self.key(TRANSCRIPT_JSON), fixed)
         self.storage.write_text(
             self.key(TRANSCRIPT_TXT), transcript.as_text(fixed, "# Transcript, Tibetan spelling fixed")
@@ -374,7 +524,9 @@ class RecordingJob:
         if lines is None:
             raise StepFailed(MISSING_TRANSCRIPT)
         suggester = Suggester(
-            LLM(self.settings.openrouter_api_key, self.settings.openrouter_model), self.storage, self.key, self.details
+            LLM(self.settings.openrouter_api_key, self.settings.openrouter_model), self.storage, self.key, self.details,
+            # What the course already has, when the recording is added to one (Studio's snapshot).
+            self.job.get("course_context") or {},
         )
         try:
             draft = suggester.run(lines, self.job.get("transcript_edits") or {}, Progress(self.studio, self.id))

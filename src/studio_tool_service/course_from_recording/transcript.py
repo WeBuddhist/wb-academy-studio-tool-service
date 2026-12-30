@@ -65,6 +65,10 @@ def as_text(lines: List[dict], heading: str) -> str:
         if line["text"] is None:
             out.append(f"{when}  ({line['speaker']} - not transcribed)")
             continue
+        if line.get("prayer"):
+            mark = "⚠" if line["warnings"] else " "
+            out.append(f"{when} {mark} ({line['speaker']} · {line['prayer']['name']}) {line['prayer']['text']}")
+            continue
         mark = "⚠" if line["warnings"] else ("ⓘ" if line["near_switch"] else " ")
         out.append(f"{when} {mark} {line['text']}")
         out.extend(f"{' ' * 30}⚠ {w}" for w in line["warnings"])

@@ -71,11 +71,24 @@ def key(path):
     return f"folder/{path}"
 
 
-def run(model, storage=None, edits=None):
+def run(model, storage=None, edits=None, context=None):
     storage = storage or MemoryStorage()
     done = []
-    draft = Suggester(model, storage, key, DETAILS).run(LINES, edits or {}, done.append)
+    draft = Suggester(model, storage, key, DETAILS, context).run(LINES, edits or {}, done.append)
     return draft, storage, done
+
+
+# Studio's course_context: what the course already has.
+CONTEXT = {
+    "course_name": "སྤྱོད་འཇུག་གི་སློབ་ཚན།",
+    "sections": [
+        {"title": "༡། སྐྱབས་འགྲོ།", "lessons": [
+            {"title": "སྐྱབས་འགྲོའི་ངོ་བོ།", "summary": "སྐྱབས་འགྲོའི་བསྡུས་དོན།"},
+            {"title": "སྐྱབས་ཡུལ།", "summary": ""},
+        ]},
+        {"title": "༢། སེམས་བསྐྱེད།", "lessons": []},
+    ],
+}
 
 
 def test_the_teachers_lines_with_the_authors_corrections():
@@ -272,3 +285,56 @@ def test_the_first_lesson_starts_with_the_opening_chanting():
     first, second = fitted["sections"][0]["lessons"]
     assert first["start"] == 0.0  # the chanting, not the teacher's first words at 12 s
     assert second["start"] == 112.0
+
+
+def test_a_new_course_says_so():
+    model = FakeLLM(outline([(0, 2), (4, 9)]))
+    run(model)
+    assert all("This is a new course: nothing has been written yet." in asked for asked in model.prompts)
+
+
+def test_the_model_sees_the_course_so_far_and_continues_it():
+    model = FakeLLM(outline([(0, 2)], [(4, 9)]))
+
+    draft, _, _ = run(model, context=CONTEXT)
+
+    # The outline and every lesson see the sections and lessons already there, with their summaries.
+    assert len(model.prompts) == 3
+    for asked in model.prompts:
+        assert "## The course so far" in asked
+        assert "1. ༡། སྐྱབས་འགྲོ།" in asked and "2. ༢། སེམས་བསྐྱེད།" in asked
+        assert "   - སྐྱབས་འགྲོའི་ངོ་བོ།: སྐྱབས་འགྲོའི་བསྡུས་དོན།" in asked and "   - སྐྱབས་ཡུལ།\n" in asked
+    # The lessons belong to the course's own name; the draft keeps the model's title for this recording.
+    assert all("Course: སྤྱོད་འཇུག་གི་སློབ་ཚན།\nSection:" in asked for asked in model.prompts[1:])
+    assert draft["course_title"] == "སྤྱོད་འཇུག"
+
+
+def test_the_course_so_far_text():
+    assert suggest.course_so_far({}) == suggest.course_so_far({"sections": []}) == (
+        "This is a new course: nothing has been written yet."
+    )
+    assert suggest.course_so_far(CONTEXT).splitlines()[:3] == [
+        "Course: སྤྱོད་འཇུག་གི་སློབ་ཚན།",
+        "It already has these sections and lessons, in order; this recording continues it:",
+        "1. ༡། སྐྱབས་འགྲོ།",
+    ]
+
+
+@pytest.mark.parametrize("title, kept", [
+    ("༥། སེམས་བསྐྱེད།", "སེམས་བསྐྱེད།"),
+    ("3. སེམས་བསྐྱེད།", "སེམས་བསྐྱེད།"),
+    ("12) སེམས་བསྐྱེད།", "སེམས་བསྐྱེད།"),
+    ("སེམས་བསྐྱེད་གཉིས།", "སེམས་བསྐྱེད་གཉིས།"),
+    # A number that is part of the title stays: a year, or a count with no mark after it.
+    ("༢༠༢༤ ལོའི་དབྱར་ཆོས།", "༢༠༢༤ ལོའི་དབྱར་ཆོས།"),
+    ("༣ དཀོན་མཆོག་གསུམ།", "༣ དཀོན་མཆོག་གསུམ།"),
+    # A title that is only a number is kept rather than lost.
+    ("༥།", "༥།"),
+])
+def test_numbers_the_model_puts_in_front_of_titles_are_taken_off(title, kept):
+    numbered = outline([(0, 2)], [(4, 9)])
+    numbered["sections"][0]["title"] = numbered["sections"][1]["lessons"][0]["title"] = title
+
+    fitted = suggest.check_outline(numbered, suggest.teacher_lines(LINES, {}))
+
+    assert fitted["sections"][0]["title"] == fitted["sections"][1]["lessons"][0]["title"] == kept

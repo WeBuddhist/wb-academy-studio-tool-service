@@ -30,8 +30,17 @@ class StudioUnavailable(TryLater):
     """Studio could not be reached, or kept answering with a server error, after a few tries."""
 
 
+class TokenRefused(TryLater):
+    """
+    Studio refused the service's token (401/403): SERVICE_TOKEN here and STUDIO_TOOL_SERVICE["TOKEN"] in Studio
+    don't match. Not the job's fault, and Studio can't be told either, so the job waits on the queue until the
+    settings are fixed.
+    """
+
+
 # Answers worth trying again: Studio busy or restarting. Anything else (e.g. 400) is a bug and is raised.
 TRANSIENT = {429, 500, 502, 503, 504}
+REFUSED_TOKEN = {401, 403}
 RETRY_DELAYS = (2, 5, 10)  # seconds between tries
 WRITE_TIMEOUT = 600  # writing a long course into Studio (copying the audio, creating the pages)
 
@@ -64,7 +73,14 @@ class Studio:
         resp = self.send("GET", job_id, attempts=len(RETRY_DELAYS) + 1)
         if resp.status_code == 404:
             raise JobGone(job_id)
+        self._check_token(job_id, resp)
         resp.raise_for_status()
+        return resp.json()
+
+    def prayer_texts(self, job_id: str) -> list:
+        """The texts of the prayers recited in the recording, from the author's files: [{"name", "text"}]."""
+        resp = self.send("GET", job_id, attempts=len(RETRY_DELAYS) + 1, path="prayers/")
+        self._check(job_id, resp)
         return resp.json()
 
     def report(self, job_id: str, attempts: int = len(RETRY_DELAYS) + 1, **fields) -> None:
@@ -87,10 +103,26 @@ class Studio:
         self._check(job_id, resp)
         return resp.json()
 
+    def rewritten(self, job_id: str, request_id: str, **answer) -> None:
+        """
+        The answer to the author's request ``request_id`` to combine or split lessons: ``lessons=`` the ones the AI
+        wrote (one per part), or ``error=`` why it couldn't. Raises JobStopped if Studio no longer waits for it
+        (e.g. the author started over).
+        """
+        resp = self.send("POST", job_id, attempts=len(RETRY_DELAYS) + 1, path="rewritten/",
+                         json={"id": request_id, **answer})
+        self._check(job_id, resp)
+
     @staticmethod
-    def _check(job_id: str, resp: requests.Response) -> None:
+    def _check_token(job_id: str, resp: requests.Response) -> None:
+        if resp.status_code in REFUSED_TOKEN:
+            raise TokenRefused(f"Studio refused the service token for job {job_id} (HTTP {resp.status_code})")
+
+    @classmethod
+    def _check(cls, job_id: str, resp: requests.Response) -> None:
         if resp.status_code == 404:
             raise JobGone(job_id)
+        cls._check_token(job_id, resp)
         if resp.status_code == 409:
             try:
                 status = resp.json().get("status")

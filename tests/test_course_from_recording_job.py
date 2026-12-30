@@ -2,12 +2,15 @@
 
 import numpy as np
 import pytest
+import requests
 
 from studio_tool_service import audio, config
 from studio_tool_service.course_from_recording import job as job_module
 from studio_tool_service.course_from_recording import clean, suggest, voices
+from studio_tool_service.course_from_recording import monlam as monlam_module
 from studio_tool_service.course_from_recording.monlam import MonlamRefused
-from studio_tool_service.course_from_recording.studio import JobStopped, StudioUnavailable
+from studio_tool_service.course_from_recording.studio import JobStopped, StudioUnavailable, TokenRefused
+from studio_tool_service.errors import TryLater
 from studio_tool_service.llm import LLMError, LLMRefused
 
 FOLDER = "studio-tools/course-from-recording/Sherab-tspc12-2026/2026-11-03_day-1_a101e248"
@@ -30,9 +33,16 @@ class FakeStudio:
         self.stopped = None
         self.stop_when = lambda fields: None
         self.unavailable_when = lambda fields: False
+        self.read_error = None  # raised when the job is read
+        self.prayers = []  # the author's prayer texts, [{name, text}]
 
     def job(self, job_id):
+        if self.read_error:
+            raise self.read_error
         return self.data
+
+    def prayer_texts(self, job_id):
+        return self.prayers
 
     def report(self, job_id, attempts=None, **fields):
         if self.unavailable_when(fields):
@@ -52,6 +62,17 @@ class FakeStudio:
             raise JobStopped(job_id, self.stopped)
         self.written = lessons
         return {"status": "course_ready", "sections": ["block-v1:section-1"]}
+
+    def rewritten(self, job_id, request_id, **answer):
+        if self.stopped:
+            raise JobStopped(job_id, self.stopped)
+        self.answers.append({"id": request_id, **answer})
+
+    @property
+    def answers(self):
+        """The answers to the author's requests to combine or split lessons."""
+        self.__dict__.setdefault("_answers", [])
+        return self.__dict__["_answers"]
 
 
 class FakeStorage:
@@ -92,10 +113,13 @@ class FakeMonlam:
         pass
 
     refuse = None  # an HTTP status to refuse every request with
+    down_for = staticmethod(lambda key: False)  # which pieces Monlam answers 503 for (e.g. when it is down)
 
     def submit(self, wav, key):
         if FakeMonlam.refuse:
             raise MonlamRefused(FakeMonlam.refuse)
+        if FakeMonlam.down_for(key):
+            raise requests.HTTPError("503 Server Error: Service Unavailable")
         FakeMonlam.sent.append(key)
         return key
 
@@ -149,12 +173,16 @@ def fakes(monkeypatch, tmp_path):
     monkeypatch.setattr(audio, "cut_mp3", cut)
     monkeypatch.setattr(job_module, "Monlam", FakeMonlam)
     FakeMonlam.sent, FakeMonlam.refuse = [], None
+    FakeMonlam.down_for = staticmethod(lambda key: False)
+    monkeypatch.setattr(monlam_module.time, "sleep", lambda seconds: None)  # no waiting between Monlam retries
 
     def run(job, storage=None, env=None, studio=None):
         studio, storage = studio or FakeStudio(job), storage or FakeStorage()
         monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
         monkeypatch.setattr(job_module, "Storage", lambda bucket: storage)
-        job_module.run(job["id"], config.load({**ENV, **(env or {})}))
+        # A request to write lessons again comes from the quick queue; everything else from the main one.
+        entry = job_module.rewrite if job.get("lesson_rewrite") else job_module.run
+        entry(job["id"], config.load({**ENV, **(env or {})}))
         return studio, storage
 
     return run
@@ -198,6 +226,44 @@ def test_after_tagging_only_the_teacher_is_transcribed(fakes):
     assert any(line["speaker"] == "translator" and line["text"] is None for line in lines)
     assert studio.reports[-1]["results"]["transcript"] == "3-transcript/transcript.txt"
     assert any("transcribed_minutes" in r and r["transcribed_minutes"] > 0 for r in studio.reports)
+
+
+def test_without_prayer_texts_the_chanting_is_not_transcribed(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+
+    _, storage = fakes(a_job(speaker_labels={"1": "chanting", "2": "teacher"}), storage)
+
+    lines = storage.files[f"{FOLDER}/3-transcript/transcript.json"]
+    assert {line["speaker"] for line in lines if line["text"]} == {"teacher"}
+    assert not any("prayer" in line for line in lines)
+
+
+def test_with_prayer_texts_the_chanting_is_transcribed_and_matched(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    studio = FakeStudio(a_job(speaker_labels={"1": "chanting", "2": "teacher"}, prayer_count=1))
+    # What the fake Monlam hears, spelling fixed, is in the prayer.
+    studio.prayers = [{"name": "Heart Sutra", "text": "ཨོཾ། ཆོས་ཀྱི་གཏམ་བཟང་པོ། །སྙིང་པོ།"}]
+
+    _, storage = fakes(studio.data, storage, studio=studio)
+
+    lines = storage.files[f"{FOLDER}/3-transcript/transcript.json"]
+    chanting = [line for line in lines if line["speaker"] == "chanting"]
+    assert chanting and all(line["text"] == "ཆོས་ཀྱི་གཏམ།" for line in chanting)
+    assert all(line["prayer"]["name"] == "Heart Sutra" and line["prayer"]["text"] == "ཆོས་ཀྱི་གཏམ་"
+               for line in chanting)
+    assert all(line["warnings"] == [] for line in chanting)
+    assert all("prayer" not in line for line in lines if line["speaker"] == "teacher")
+    text = storage.files[f"{FOLDER}/3-transcript/transcript.txt"]
+    assert "(chanting · Heart Sutra) ཆོས་ཀྱི་གཏམ་" in text
+
+
+def test_with_prayer_texts_a_recording_of_only_chanting_still_needs_the_teacher(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    studio = FakeStudio(a_job(speaker_labels={"1": "chanting", "2": "chanting"}, prayer_count=1))
+
+    fakes(studio.data, storage, studio=studio)
+
+    assert studio.reports[-1]["error"] == "No teacher speech was found to transcribe."
 
 
 def test_a_retry_does_not_pay_twice_for_pieces_already_transcribed(fakes):
@@ -254,6 +320,62 @@ def test_an_unexpected_error_fails_the_job_with_a_plain_message(fakes, monkeypat
 
 def test_a_job_that_is_not_queued_is_left_alone(fakes):
     studio, _ = fakes(a_job(status="needs_speaker_labels"))
+    assert studio.reports == []
+
+
+def test_an_unusable_answer_when_reading_the_job_fails_it_instead_of_dropping_it(fakes):
+    studio = FakeStudio(a_job())
+    studio.read_error = requests.HTTPError("400 Client Error")
+
+    fakes(studio.data, studio=studio)
+
+    assert studio.reports == [{"status": "failed", "error": job_module.GENERIC_ERROR}]
+
+
+def test_a_job_read_without_a_status_fails_instead_of_being_dropped(fakes):
+    job = a_job()
+    del job["status"]
+
+    studio, _ = fakes(job)
+
+    assert studio.reports == [{"status": "failed", "error": job_module.GENERIC_ERROR}]
+
+
+def test_a_refused_token_keeps_the_job_on_the_queue(fakes):
+    studio = FakeStudio(a_job())
+    studio.read_error = TokenRefused("HTTP 403")
+
+    with pytest.raises(TryLater):
+        fakes(studio.data, studio=studio)
+
+    assert studio.reports == []  # Studio would refuse a report too
+
+
+def test_giving_up_on_a_job_tells_the_author(monkeypatch):
+    studio = FakeStudio(a_job())
+    monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
+
+    job_module.give_up(studio.data["id"], config.load(ENV), "Studio answered 500")
+
+    assert studio.reports == [{"status": "failed", "error": job_module.GAVE_UP}]
+
+
+def test_giving_up_waits_too_while_studio_cannot_be_told(monkeypatch):
+    studio = FakeStudio(a_job())
+    studio.unavailable_when = lambda fields: True
+    monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
+
+    with pytest.raises(TryLater):
+        job_module.give_up(studio.data["id"], config.load(ENV), "Studio answered 500")
+
+
+def test_a_job_studio_stopped_meanwhile_is_left_as_it_is_when_it_cannot_be_read(fakes):
+    studio = FakeStudio(a_job())
+    studio.read_error = requests.HTTPError("400 Client Error")
+    studio.stopped = "cancelled"
+
+    fakes(studio.data, studio=studio)  # the refused failure report is not raised
+
     assert studio.reports == []
 
 
@@ -354,7 +476,27 @@ def test_a_refused_monlam_key_stops_at_once_with_a_plain_reason(fakes):
     studio, _ = fakes(a_job(speaker_labels={"1": "teacher", "2": "translator"}), storage)
 
     assert studio.reports[-1]["status"] == "failed"
-    assert studio.reports[-1]["error"].startswith("Monlam refused this server's key")
+    assert studio.reports[-1]["error"].startswith("The speech-to-text service didn't accept our access key")
+
+
+def test_monlam_not_answering_at_all_is_explained_plainly(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    FakeMonlam.down_for = staticmethod(lambda key: True)
+
+    studio, _ = fakes(a_job(speaker_labels={"1": "teacher", "2": "translator"}), storage)
+
+    assert studio.reports[-1]["status"] == "failed"
+    assert studio.reports[-1]["error"] == job_module.MONLAM_DOWN
+    assert "503" not in studio.reports[-1]["error"]
+
+
+def test_only_some_parts_failing_says_the_rest_are_kept(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    FakeMonlam.down_for = staticmethod(lambda key: "-0001-" in key)  # the first piece only
+
+    studio, _ = fakes(a_job(speaker_labels={"1": "teacher", "2": "translator"}), storage)
+
+    assert studio.reports[-1]["error"] == job_module.MONLAM_PARTLY_FAILED
 
 
 def test_out_of_credit_says_so(fakes):
@@ -377,6 +519,37 @@ def test_no_speech_at_all_is_explained(fakes, monkeypatch):
     assert studio.reports[-1]["error"].startswith("No one could be heard speaking")
 
 
+@pytest.mark.parametrize("failure", [voices.NoSpeech("No speech was found."), OSError("disk full")])
+def test_starting_over_while_a_step_fails_still_removes_what_the_run_wrote(fakes, monkeypatch, failure):
+    def failing(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(voices, "find_voices", failing)
+    studio = FakeStudio(a_job())
+    # The author starts over just before the failure is reported: Studio refuses the report.
+    studio.stop_when = lambda fields: fields.get("status") == "failed" and "cancelled"
+    storage = FakeStorage({ORIGINAL: b"audio"})
+
+    fakes(studio.data, storage, studio=studio)  # not raised
+
+    assert "failed" not in studio.statuses()
+    assert list(storage.files) == [ORIGINAL]  # job.json, written before the step, is gone
+
+
+def test_a_failure_report_refused_for_another_reason_stops_without_deleting(fakes, monkeypatch):
+    def failing(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(voices, "find_voices", failing)
+    studio = FakeStudio(a_job())
+    studio.stop_when = lambda fields: fields.get("status") == "failed" and "course_ready"
+    storage = FakeStorage({ORIGINAL: b"audio"})
+
+    fakes(studio.data, storage, studio=studio)
+
+    assert f"{FOLDER}/job.json" in storage.files
+
+
 def test_progress_never_goes_back_when_garbled_pieces_are_sent_again(fakes, monkeypatch):
     storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
     # The first reply for each piece is garbled; the halves come back fine.
@@ -389,6 +562,34 @@ def test_progress_never_goes_back_when_garbled_pieces_are_sent_again(fakes, monk
 
     progress = [r["progress"] for r in studio.reports if set(r) == {"progress"}]
     assert progress == sorted(progress) and progress[-1] >= 90
+
+
+def test_only_the_teachers_garbled_pieces_are_sent_again(fakes, monkeypatch):
+    # Chanting repeats itself (a mantra), which looks garbled; sending it again would only cost more.
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    studio = FakeStudio(a_job(speaker_labels={"1": "chanting", "2": "teacher"}, prayer_count=1))
+    studio.prayers = [{"name": "Heart Sutra", "text": "ཨོཾ། ཆོས་ཀྱི་གཏམ་བཟང་པོ། །སྙིང་པོ།"}]
+    monkeypatch.setattr(
+        job_module.pieces, "is_garbled", lambda piece, result: not piece["id"].endswith(("a", "b"))
+    )
+
+    _, storage = fakes(studio.data, storage, studio=studio)
+
+    plan = storage.files[f"{FOLDER}/3-transcript/working/plan.json"]
+    halved = {piece["label"] for piece in plan if piece["id"].endswith(("a", "b"))}
+    assert halved == {"teacher"}
+
+
+def test_monlam_down_on_a_retry_says_so_though_earlier_parts_are_kept(fakes):
+    storage = FakeStorage({f"{FOLDER}/1-voices/timeline.json": TIMELINE, f"{FOLDER}/2-clean/clean.flac": b"x"})
+    labels = {"1": "teacher", "2": "translator"}
+    FakeMonlam.down_for = staticmethod(lambda key: "-0001-" in key)  # the first try: one piece fails
+    fakes(a_job(speaker_labels=labels), storage)
+    FakeMonlam.down_for = staticmethod(lambda key: True)  # then Monlam goes down
+
+    studio, _ = fakes(a_job(speaker_labels=labels), storage)
+
+    assert studio.reports[-1]["error"] == job_module.MONLAM_DOWN
 
 
 def _every_report(init):
@@ -412,15 +613,20 @@ TRANSCRIBED = {"transcript": "3-transcript/transcript.txt", "transcript_json": "
 
 class FakeLLM:
     refuse = None  # an error to raise instead of answering
+    combined = {"title": "ཀ་ཁ།"}  # the title of a lesson written again
     calls = 0
+    prompts = []
 
     def __init__(self, api_key, model):
         self.tokens_in = self.tokens_out = 0
 
     def json(self, prompt, schema, system=""):
         FakeLLM.calls += 1
+        FakeLLM.prompts.append(prompt)
         if FakeLLM.refuse:
             raise FakeLLM.refuse
+        if schema is suggest.REWRITE_SCHEMA:
+            return {**FakeLLM.combined, "summary": "བསྡུས།", "key_points": ["ཀ"], "mcq": [], "reflection": ["བསམ།"]}
         if schema is suggest.OUTLINE_SCHEMA:
             return {"course_title": "སྤྱོད་འཇུག", "sections": [{"title": "ལེའུ།", "lessons": [
                 {"title": "ཀ", "first_line": 0, "last_line": 0},
@@ -451,7 +657,7 @@ def transcribed_storage(**files):
 @pytest.fixture
 def course_fakes(fakes, monkeypatch):
     monkeypatch.setattr(job_module, "LLM", FakeLLM)
-    FakeLLM.refuse, FakeLLM.calls = None, 0
+    FakeLLM.refuse, FakeLLM.calls, FakeLLM.prompts, FakeLLM.combined = None, 0, [], {"title": "ཀ་ཁ།"}
     cut = []
 
     def mp3(sound, rate, dest):
@@ -480,6 +686,22 @@ def test_once_the_transcript_is_checked_a_course_is_suggested(course_fakes):
     assert draft["sections"][0]["lessons"][1]["reflection"] == ["བསམ།"]
     assert storage.files[f"{FOLDER}/4-course/suggestion.json"] == draft
     assert FakeLLM.calls == 3  # the outline, then each lesson
+
+
+def test_the_suggestion_continues_the_course_studio_sent(course_fakes):
+    context = {"course_name": "སྤྱོད་འཇུག", "sections": [{"title": "༡། སྐྱབས་འགྲོ།", "lessons": [
+        {"title": "སྐྱབས་ཡུལ།", "summary": "བསྡུས་དོན།"}
+    ]}]}
+
+    course_fakes(a_job(results=TRANSCRIBED, course_context=context), transcribed_storage())
+
+    assert len(FakeLLM.prompts) == 3
+    assert all("1. ༡། སྐྱབས་འགྲོ།" in asked and "སྐྱབས་ཡུལ།: བསྡུས་དོན།" in asked for asked in FakeLLM.prompts)
+
+
+def test_a_job_from_before_the_course_context_is_a_new_course(course_fakes):
+    course_fakes(a_job(results=TRANSCRIBED), transcribed_storage())  # no course_context at all
+    assert all("This is a new course" in asked for asked in FakeLLM.prompts)
 
 
 def test_suggesting_needs_an_openrouter_key(course_fakes):
@@ -523,6 +745,28 @@ def test_the_approved_draft_is_cut_into_lessons_and_studio_writes_the_course(cou
     index = storage.files[f"{FOLDER}/5-lessons/lessons.json"]
     assert index["s1-l2"]["number"] == "1-2" and index["s1-l2"]["pieces"]["translator"][0][2] == "translator"
     assert FakeLLM.calls == 0
+
+
+def test_chanting_is_cut_into_a_recitation_track_of_its_own(course_fakes):
+    # Prayers from 15 to 25 s, then the teacher again: the second lesson gets three clips.
+    lines = [dict(line) for line in TRANSCRIPT]
+    lines[1:2] = [
+        {"start": 15.0, "end": 25.0, "speaker": "chanting", "text": None, "warnings": []},
+        {"start": 25.0, "end": 30.0, "speaker": "teacher", "text": "ཁ།", "warnings": []},
+    ]
+    storage = transcribed_storage(**{f"{FOLDER}/3-transcript/transcript.json": lines})
+
+    studio, storage = course_fakes(a_job(results=TRANSCRIBED, course_draft=a_draft(), course_approved=True), storage)
+
+    assert studio.written["s1-l2"] == {"tracks": {
+        "bo": "5-lessons/lesson-1-2_bo.mp3",
+        "recitation": "5-lessons/lesson-1-2_recitation.mp3",
+        "translator": "5-lessons/lesson-1-2_translator.mp3",
+    }}
+    assert storage.files[f"{FOLDER}/5-lessons/lesson-1-2_recitation.mp3"] == b"mp3"
+    pieces = storage.files[f"{FOLDER}/5-lessons/lessons.json"]["s1-l2"]["pieces"]
+    assert {voices for _, _, voices in pieces["recitation"]} == {"chanting"}
+    assert {voices for _, _, voices in pieces["bo"]} == {"teacher"}
 
 
 def test_cutting_continues_with_the_lessons_not_cut_yet(course_fakes):
@@ -591,3 +835,148 @@ def test_a_lesson_with_no_sound_of_the_teacher_is_named(course_fakes, monkeypatc
     assert studio.statuses()[-1] == "failed"
     assert "“སྐྱབས་འགྲོ།”" in studio.reports[-1]["error"]
     assert studio.written is None  # Studio wasn't asked to write a course missing a lesson's audio
+
+
+def combining(**changes):
+    """A job waiting for the author, who asked for the first section's two lessons to be combined."""
+    draft = a_draft()
+    draft["sections"][0]["title"] = "སྐྱབས་འགྲོའི་ལེའུ།"
+    first, second = draft["sections"][0]["lessons"]
+    place = {"id": "c0-3", "first_line": 0, "last_line": 3, "start": 0.0, "end": 70.0, "minutes": 1.2}
+    return a_job(status="course_draft_ready", results=TRANSCRIBED, course_draft=draft,
+                 lesson_rewrite={"id": "request-1", "kind": "combine", "originals": [first, second],
+                                 "parts": [place]}, **changes)
+
+
+def splitting():
+    """A job waiting for the author, who asked for a lesson over lines 0-3 to be split before line 1."""
+    draft = a_draft()
+    whole = {**draft["sections"][0]["lessons"][0], "id": "c0-3", "title": "ཀ་ཁ།", "last_line": 3, "end": 70.0}
+    draft["sections"][0]["lessons"] = [whole]
+    parts = [{"id": "p0-0", "first_line": 0, "last_line": 0, "start": 0.0, "end": 15.0, "minutes": 0.2},
+             {"id": "p1-3", "first_line": 1, "last_line": 3, "start": 15.0, "end": 70.0, "minutes": 0.9}]
+    return a_job(status="course_draft_ready", results=TRANSCRIBED, course_draft=draft,
+                 lesson_rewrite={"id": "request-2", "kind": "split", "originals": [whole], "parts": parts})
+
+
+WRITTEN = {"title": "ཀ་ཁ།", "summary": "བསྡུས།", "key_points": ["ཀ"], "mcq": [], "reflection": ["བསམ།"]}
+
+
+def test_two_lessons_are_written_again_as_one(course_fakes):
+    studio, storage = course_fakes(combining(), transcribed_storage())
+
+    assert studio.answers == [{"id": "request-1", "lessons": [WRITTEN]}]
+    # The job goes on waiting for the author: nothing else is reported or written.
+    assert studio.reports == [] and storage.files == transcribed_storage().files
+    asked = FakeLLM.prompts[0]
+    # From the teacher's words of both (lines 0 to 3), not the next lesson's (line 4).
+    assert "ཀ།\nཁ།" in asked and "ག།" not in asked
+    assert "སྐྱབས་འགྲོའི་ལེའུ།" in asked and "joined two lessons" in asked and FakeLLM.calls == 1
+
+
+def test_a_split_lesson_is_written_as_two(course_fakes):
+    studio, _ = course_fakes(splitting(), transcribed_storage())
+
+    assert studio.answers == [{"id": "request-2", "lessons": [WRITTEN, WRITTEN]}]
+    first, second = FakeLLM.prompts
+    # Each part from its own lines only.
+    assert "## The teacher's words\n\nཀ།" in first and "ཁ།" not in first.split("## The teacher's words")[1]
+    assert "## The teacher's words\n\nཁ།" in second and "ཀ།" not in second.split("## The teacher's words")[1]
+    assert "This is the first part" in first and "This is the second part" in second
+
+
+def test_two_lessons_with_the_line_between_them_moved_are_written_again(course_fakes):
+    job = combining()
+    first, second = job["lesson_rewrite"]["originals"]
+    job["lesson_rewrite"] = {
+        "id": "request-3", "kind": "move", "originals": [first, second],
+        "parts": [{"id": "p0-0", "first_line": 0, "last_line": 0, "start": 0.0, "end": 15.0, "minutes": 0.2},
+                  {"id": "p1-3", "first_line": 1, "last_line": 3, "start": 15.0, "end": 70.0, "minutes": 0.9}],
+    }
+    studio, _ = course_fakes(job, transcribed_storage())
+
+    assert studio.answers == [{"id": "request-3", "lessons": [WRITTEN, WRITTEN]}]
+    first_prompt, second_prompt = FakeLLM.prompts
+    assert "moved the line between two lessons" in first_prompt and "This is the first of the two" in first_prompt
+    assert "This is the second of the two" in second_prompt
+    # Each from its own lines: the teacher's line 0 in the first, line 1 in the second.
+    assert first_prompt.rstrip().endswith("ཀ།") and second_prompt.rstrip().endswith("ཁ།")
+
+
+def test_a_rewritten_lesson_with_english_is_asked_for_again(course_fakes):
+    FakeLLM.combined = {"title": "Refuge ཀ་ཁ།"}
+    studio, _ = course_fakes(combining(), transcribed_storage())
+    assert FakeLLM.calls == 2 and "Refuge" in FakeLLM.prompts[1]
+    assert studio.answers[0]["lessons"][0]["title"] == "Refuge ཀ་ཁ།"  # still English: the author can fix it
+
+
+def test_a_rewritten_lesson_without_a_title_gets_one(course_fakes):
+    FakeLLM.combined = {"title": "  "}
+    studio, _ = course_fakes(combining(), transcribed_storage())
+    assert studio.answers[0]["lessons"][0]["title"] == "ཀ ཀ"  # the two titles
+    studio, _ = course_fakes(splitting(), transcribed_storage())
+    assert [lesson["title"] for lesson in studio.answers[0]["lessons"]] == ["ཀ་ཁ།", "ཀ་ཁ།"]  # the lesson's own
+
+
+def test_when_the_model_fails_the_author_is_told_and_the_job_waits_on(course_fakes):
+    FakeLLM.refuse = LLMError("OpenRouter did not answer after 5 tries")
+    studio, _ = course_fakes(combining(), transcribed_storage())
+    assert studio.answers == [{"id": "request-1", "error": job_module.rewrite_message(LLMError("busy"))}]
+    assert "couldn't write" in studio.answers[0]["error"]
+    assert studio.reports == []
+
+    FakeLLM.refuse = LLMRefused(402, "Insufficient credits")
+    studio, _ = course_fakes(splitting(), transcribed_storage())
+    assert "run out of credit" in studio.answers[0]["error"]
+
+
+def test_rewriting_needs_an_openrouter_key_and_the_transcript(course_fakes):
+    studio, _ = course_fakes(combining(), transcribed_storage(), env={"OPENROUTER_API_KEY": ""})
+    assert "no OpenRouter key" in studio.answers[0]["error"]
+    studio, _ = course_fakes(combining(), FakeStorage())
+    assert studio.answers[0]["error"] == job_module.MISSING_TRANSCRIPT
+    assert FakeLLM.calls == 0
+
+
+def test_a_transcript_that_cant_be_read_just_now_is_still_answered(course_fakes):
+    # S3 failing (not a missing file): Studio hears back at once, not after it gives up on the request.
+    class FailingStorage(FakeStorage):
+        def read_json(self, key):
+            raise RuntimeError("S3 answered 503")
+
+    studio, _ = course_fakes(combining(), FailingStorage())
+    assert studio.answers == [{"id": "request-1", "error": job_module.REWRITE_ERROR}]
+    assert FakeLLM.calls == 0
+
+
+def test_an_unexpected_error_while_rewriting_is_a_plain_message(course_fakes, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(job_module, "rewritten_lesson", broken)
+    studio, _ = course_fakes(combining(), transcribed_storage())
+    assert studio.answers[0]["error"] == job_module.REWRITE_ERROR
+
+
+def test_lessons_studio_no_longer_waits_for_are_dropped(course_fakes):
+    studio = FakeStudio(combining())
+    studio.stopped = "cancelled"
+    course_fakes(combining(), transcribed_storage(), studio=studio)  # no error: nothing more to do
+    assert studio.answers == []
+
+
+def test_the_main_queue_leaves_lessons_to_write_again_to_the_quick_one(course_fakes, monkeypatch):
+    studio, _ = course_fakes(combining(), transcribed_storage())  # through rewrite: written
+    assert studio.answers and FakeLLM.calls == 1
+    studio = FakeStudio(combining())
+    monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
+    job_module.run("a101e248-9420-45f5-aa20-875e33df1f8a", config.load({**ENV, "OPENROUTER_API_KEY": "k"}))
+    assert studio.answers == [] and FakeLLM.calls == 1  # the main queue's run: waiting for the author, left alone
+
+
+def test_a_request_already_answered_is_left_alone(course_fakes, monkeypatch):
+    # Studio sends no request once it isn't waiting for one (answered, failed or timed out).
+    studio = FakeStudio({**combining(), "lesson_rewrite": None})
+    monkeypatch.setattr(job_module, "Studio", lambda url, token: studio)
+    job_module.rewrite("a101e248-9420-45f5-aa20-875e33df1f8a", config.load({**ENV, "OPENROUTER_API_KEY": "k"}))
+    assert studio.answers == [] and studio.reports == [] and FakeLLM.calls == 0

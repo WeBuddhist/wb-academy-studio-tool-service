@@ -29,8 +29,13 @@ USER app
 # Download the speaker model into the image, so jobs never wait for (or depend on) a download.
 ENV MODEL_DIR=/app/models \
     HF_HOME=/app/models/huggingface
+# Pinned to one commit of huggingface.co/speechbrain/spkrec-ecapa-voxceleb (its settings and its weights), so every
+# build finds the same voices.
+ARG SPEAKER_MODEL_REVISION=0f99f2d0ebe89ac095bcc5903c4dd8f72b367286
 RUN python -c "from speechbrain.inference.speaker import EncoderClassifier; \
-EncoderClassifier.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir='/app/models/spkrec-ecapa-voxceleb')"
+from speechbrain.utils.fetching import FetchConfig; \
+EncoderClassifier.from_hparams(source='speechbrain/spkrec-ecapa-voxceleb', savedir='/app/models/spkrec-ecapa-voxceleb', \
+fetch_config=FetchConfig(revision='${SPEAKER_MODEL_REVISION}'))"
 ENV HF_HUB_OFFLINE=1
 
 # The code is used from /app/src (not pip-installed), so `tutor dev` can mount a live checkout over it.

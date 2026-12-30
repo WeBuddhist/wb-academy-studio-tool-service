@@ -371,6 +371,17 @@ def test_a_refused_report_stops_the_job_without_retrying(no_wait):
     assert stopped.value.status == "cancelled" and session.calls == 1
 
 
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_token_means_try_the_job_later_without_asking_again(no_wait, status):
+    studio = studio_module.Studio("http://cms", "t", FakeSession(FakeResponse(status), FakeResponse(status)))
+
+    with pytest.raises(studio_module.TokenRefused):
+        studio.job("j")
+    with pytest.raises(studio_module.TokenRefused):
+        studio.report("j", progress=5)
+    assert studio.session.calls == 2
+
+
 def test_a_progress_report_is_tried_once_and_skipped_if_studio_is_busy(no_wait):
     session = FakeSession(FakeResponse(502), FakeResponse(200))
     progress = studio_module.Progress(studio_module.Studio("http://cms", "t", session), "j", every_seconds=0)

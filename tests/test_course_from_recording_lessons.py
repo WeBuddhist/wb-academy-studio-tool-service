@@ -40,12 +40,18 @@ def test_each_voice_goes_to_its_track():
         turn(90.0, 95.0, "other"), turn(95.0, 100.0, "no speech"), turn(100.0, 130.0, "teacher"),
     ]
     tracks = lessons.lesson_pieces(turns, 0.0, 120.0, np.zeros((0, 2)))
-    # Chanting and the teacher are next to each other: one piece. The lesson ends at 120 s.
+    # Chanting has a track of its own, even right next to the teacher. The lesson ends at 120 s.
+    assert tracks["recitation"] == [{"start": 0.0, "end": 30.0, "voices": "chanting"}]
     assert tracks["bo"] == [
-        {"start": 0.0, "end": 60.0, "voices": "chanting+teacher"},
+        {"start": 30.0, "end": 60.0, "voices": "teacher"},
         {"start": 100.0, "end": 120.0, "voices": "teacher"},
     ]
     assert tracks["translator"] == [{"start": 60.0, "end": 90.0, "voices": "translator"}]
+
+
+def test_a_lesson_without_chanting_has_no_recitation_track():
+    turns = [turn(0.0, 30.0, "teacher"), turn(30.0, 60.0, "translator")]
+    assert set(lessons.lesson_pieces(turns, 0.0, 60.0, np.zeros((0, 2)))) == {"bo", "translator"}
 
 
 def test_slivers_are_left_out_and_tracks_with_nothing_dropped():
